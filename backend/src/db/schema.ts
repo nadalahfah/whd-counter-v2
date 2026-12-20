@@ -6,6 +6,7 @@ import {
   serial,
   integer,
   boolean,
+  index,
 } from 'drizzle-orm/pg-core';
 
 export const profiles = pgTable('profiles', {
@@ -32,14 +33,20 @@ export const transactions = pgTable('transactions', {
   paymentMethod: varchar('payment_method', { length: 50 }),
   notes: varchar('notes', { length: 500 }),
   createdAt: timestamp('created_at').defaultNow(),
-});
+}, (table) => [
+  index('transactions_profile_created_idx').on(table.profileId, table.createdAt),
+  index('transactions_created_at_idx').on(table.createdAt),
+  index('transactions_status_idx').on(table.status),
+]);
 export const bankAccounts = pgTable('bank_accounts', {
   id: serial('id').primaryKey(),
   bankName: varchar('bank_name', { length: 50 }).notNull(),
   accountNumber: varchar('account_number', { length: 50 }),
   balance: integer('balance').notNull().default(0),
   updatedAt: timestamp('updated_at').defaultNow(),
-});
+}, (table) => [
+  index('bank_accounts_bank_name_idx').on(table.bankName),
+]);
 export const balanceMovements = pgTable('balance_movements', {
   id: serial('id').primaryKey(),
   bankAccountId: integer('bank_account_id')
@@ -53,7 +60,10 @@ export const balanceMovements = pgTable('balance_movements', {
   balanceAfter: integer('balance_after').notNull(),
   description: varchar('description', { length: 255 }),
   createdAt: timestamp('created_at').defaultNow(),
-});
+}, (table) => [
+  index('balance_movements_account_created_idx').on(table.bankAccountId, table.createdAt),
+  index('balance_movements_transaction_idx').on(table.transactionId),
+]);
 export const vouchers = pgTable('vouchers', {
   id: serial('id').primaryKey(),
   productName: varchar('product_name', { length: 150 }).notNull(),
@@ -83,7 +93,10 @@ export const stockMovements = pgTable('stock_movements', {
   quantity: integer('quantity').notNull(),
   description: varchar('description', { length: 255 }),
   createdAt: timestamp('created_at').defaultNow(),
-});
+}, (table) => [
+  index('stock_movements_product_idx').on(table.productType, table.productId),
+  index('stock_movements_transaction_idx').on(table.transactionId),
+]);
 export const notifications = pgTable('notifications', {
   id: serial('id').primaryKey(),
   profileId: uuid('profile_id')
@@ -93,7 +106,9 @@ export const notifications = pgTable('notifications', {
   message: varchar('message', { length: 500 }).notNull(),
   isRead: boolean('is_read').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow(),
-});
+}, (table) => [
+  index('notifications_profile_created_idx').on(table.profileId, table.createdAt),
+]);
 export const auditLogs = pgTable('audit_logs', {
   id: serial('id').primaryKey(),
   profileId: uuid('profile_id')
@@ -102,4 +117,6 @@ export const auditLogs = pgTable('audit_logs', {
   entity: varchar('entity', { length: 100 }).notNull(),
   description: varchar('description', { length: 500 }),
   createdAt: timestamp('created_at').defaultNow(),
-});
+}, (table) => [
+  index('audit_logs_created_at_idx').on(table.createdAt),
+]);
