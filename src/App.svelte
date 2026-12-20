@@ -1,5 +1,6 @@
 <script lang="ts">
 import whdLogo from './assets/whd-logo.jpeg';
+import Login from './login.svelte';
 
 type Transaction = {
   id: number;
@@ -20,6 +21,110 @@ type User = {
 };
 
 type ModalType = 'add' | 'edit' | 'detail' | 'delete' | 'correction' | null;
+type LoginUser = {
+  id: string;
+  name: string;
+  email: string;
+  role: 'ADMIN' | 'KARYAWAN';
+};
+
+let isAuthenticated = $state(false);
+let currentUser = $state<LoginUser | null>(null);
+let accessToken = $state('');
+async function loadTransactions(token: string) {
+  try {
+    const response = await fetch('/api/transactions', {
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal mengambil transaksi');
+    }
+
+    transactions = result.data.map((item: any) => ({
+      id: item.id,
+      date: new Date(item.createdAt).toLocaleDateString('en-GB'),
+      product: item.product,
+      type: item.type,
+      amount: `Rp ${Number(item.amount).toLocaleString('id-ID')}`,
+      status: item.status,
+      paymentMethod: item.paymentMethod || '',
+      notes: item.notes || ''
+    }));
+
+  } catch (error) {
+    console.error('Gagal mengambil transaksi:', error);
+    alert('Gagal mengambil data transaksi dari server.');
+  }
+}
+
+type ReportSummary = {
+  totalTransactions: number;
+  completedTransactions: number;
+  pendingTransactions: number;
+  totalIncome: number;
+  categories: Record<string, number>;
+};
+
+let reportSummary = $state<ReportSummary | null>(null);
+let reportSummaryLoading = $state(false);
+
+async function loadReportSummary(token: string) {
+  reportSummaryLoading = true;
+
+  try {
+    const response = await fetch('/api/reports/summary', {
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal mengambil ringkasan');
+    }
+
+    reportSummary = result.data;
+  } catch (error) {
+    console.error('Gagal mengambil ringkasan Dashboard:', error);
+    reportSummary = null;
+  } finally {
+    reportSummaryLoading = false;
+  }
+}
+
+function handleLogin(user: LoginUser, token: string) {
+  currentUser = user;
+  accessToken = token;
+  userRole = user.role;
+  employeeName = user.name;
+  employeeEmail = user.email;
+  isAuthenticated = true;
+  activePage = 'Dashboard';
+
+  loadTransactions(token);
+  loadBalances(token);
+  loadPhysicalStocks(token);
+  loadVoucherStocks(token);
+
+  if (user.role === 'ADMIN') {
+    loadReportSummary(token);
+  }
+}
+
+function handleLogout() {
+  isAuthenticated = false;
+  currentUser = null;
+  accessToken = '';
+  transactions = [];
+  bankAccounts = [];
+  balanceHistory = [];
+}
 
 let activePage = $state('Dashboard');
 let userRole = $state('ADMIN'); // 'ADMIN' atau 'KARYAWAN' - edit/hapus hanya untuk Admin
@@ -47,11 +152,158 @@ const menus = $derived(
 
 
 
-const stock = [
-  { name: 'Saldo Digital', amount: 'Rp 875.000', status: 'Normal', color: 'green', icon: '▣' },
-  { name: 'Voucher / Kuota', amount: '12 Item', status: '3 segera habis', color: 'gold', icon: '▤' },
-  { name: 'Barang Fisik', amount: '48 Item', status: '5 dead stock', color: 'red', icon: '⬡' }
-];
+
+type BankAccount = {
+  id: number;
+  bankName: string;
+  accountNumber: string | null;
+  balance: number;
+};
+
+type BalanceMovement = {
+  id: number;
+  bankAccountId: number;
+  bankName: string;
+  type: string;
+  amount: number;
+  balanceBefore: number;
+  balanceAfter: number;
+  description: string | null;
+  createdAt: string | null;
+};
+
+let bankAccounts = $state<BankAccount[]>([]);
+let balanceHistory = $state<BalanceMovement[]>([]);
+
+async function loadBalances(token: string) {
+  try {
+    const response = await fetch('/api/balances', {
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal mengambil saldo');
+    }
+
+    bankAccounts = result.data;
+  } catch (error) {
+    console.error('Gagal mengambil saldo:', error);
+    alert('Gagal mengambil data saldo rekening.');
+    return;
+  }
+
+  await loadBalanceHistory(token, bankAccounts);
+}
+
+async function loadBalanceHistory(token: string, accounts: BankAccount[]) {
+  try {
+    const results = await Promise.all(
+      accounts.map(async (account) => {
+        const response = await fetch(`/api/balances/${account.id}/history`, {
+          headers: {
+            Authorization: `Bearer ${token}`
+          }
+        });
+
+        const result = await response.json();
+
+        if (!response.ok || result.status !== 'success') {
+          throw new Error(result.message || 'Gagal mengambil riwayat saldo');
+        }
+
+        return (result.data as Omit<BalanceMovement, 'bankName'>[]).map(
+          (item) => ({ ...item, bankName: account.bankName })
+        );
+      })
+    );
+
+    // Terbaru di atas. Jika waktunya sama, id yang lebih besar dianggap lebih baru.
+    balanceHistory = results.flat().sort((a, b) => {
+      const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+      const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+      return timeB - timeA || b.id - a.id;
+    });
+  } catch (error) {
+    console.error('Gagal mengambil riwayat saldo:', error);
+    alert('Gagal mengambil riwayat pergerakan saldo.');
+  }
+}
+
+function isMovementIn(item: BalanceMovement): boolean {
+  if (item.type === 'TRANSACTION') return false;
+  if (item.type === 'ADJUSTMENT') return item.balanceAfter > item.balanceBefore;
+  return true;
+}
+
+function movementTypeLabel(type: string): string {
+  switch (type) {
+    case 'TOP_UP':
+      return 'Tambah modal';
+    case 'TRANSACTION':
+      return 'Transaksi';
+    case 'REVERSAL':
+      return 'Pembalikan transaksi';
+    case 'ADJUSTMENT':
+      return 'Koreksi saldo';
+    default:
+      return type;
+  }
+}
+
+function formatMovementDate(value: string | null): string {
+  if (!value) return '-';
+  return new Date(value).toLocaleString('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+}
+async function loadPhysicalStocks(token: string) {
+  try {
+    const response = await fetch('/api/physical-stocks', {
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal mengambil stok barang');
+    }
+
+    physicalStocks = result.data;
+  } catch (error) {
+    console.error('Gagal mengambil stok barang:', error);
+    alert('Gagal mengambil data stok barang fisik.');
+  }
+}
+async function loadVoucherStocks(token: string) {
+  try {
+    const response = await fetch('/api/vouchers', {
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal mengambil stok voucher');
+    }
+
+    voucherStocks = result.data;
+  } catch (error) {
+    console.error('Gagal mengambil stok voucher:', error);
+    alert('Gagal mengambil data stok voucher.');
+  }
+}
 
 type Notification = {
   id: number;
@@ -151,17 +403,42 @@ let totalTransaksi = $derived(
 
 
  
-const stats = [
-  { title: 'Pemasukan', value: 'Rp 2.750.000', change: '+12%', icon: '▣' },
-  { title: 'Transaksi', value: '48', change: '+8%', icon: '▤' },
-  { title: 'Persediaan', value: '3 Jenis', change: 'Perlu perhatian', icon: '⬡' },
+const stats = $derived([
   {
-  title: 'Notifikasi',
-  value: String(alerts.filter(alert => !alert.read).length),
-  change: 'Belum dibaca',
-  icon: '♧'
-}
-];
+    title: 'Pemasukan',
+    value: reportSummaryLoading
+      ? 'Memuat...'
+      : reportSummary
+        ? formatCurrency(String(reportSummary.totalIncome))
+        : 'Tidak tersedia',
+    change: 'Total pemasukan selesai',
+    icon: '▣'
+  },
+  {
+    title: 'Transaksi',
+    value: reportSummaryLoading
+      ? 'Memuat...'
+      : reportSummary
+        ? String(reportSummary.totalTransactions)
+        : 'Tidak tersedia',
+    change: reportSummary
+      ? `${reportSummary.completedTransactions} selesai`
+      : 'Data transaksi',
+    icon: '▤'
+  },
+  {
+    title: 'Persediaan',
+    value: '3 Jenis',
+    change: 'Perlu perhatian',
+    icon: '⬡'
+  },
+  {
+    title: 'Notifikasi',
+    value: String(alerts.filter(alert => !alert.read).length),
+    change: 'Belum dibaca',
+    icon: '♧'
+  }
+]);
 let activeNotificationFilter = $state('Semua');
 
 let filteredAlerts = $derived(
@@ -180,13 +457,7 @@ type Correction = {
 
 let corrections = $state<Correction[]>([]);
 let correctionReason = $state('');
-let transactions = $state<Transaction[]>([
-  
-  { id: 1, date: '03/12/2026', product: 'Paket Internet 10GB', type: 'Kuota', amount: 'Rp 60.000', status: 'Selesai', paymentMethod: 'Tunai', notes: '' },
-  { id: 2, date: '03/12/2026', product: 'Pulsa Telkomsel 25K', type: 'Pulsa', amount: 'Rp 25.000', status: 'Selesai', paymentMethod: 'Tunai', notes: '' },
-  { id: 3, date: '03/12/2026', product: 'Casing HP', type: 'Fisik', amount: 'Rp 35.000', status: 'Selesai', paymentMethod: 'QRIS', notes: '' },
-  { id: 4, date: '03/12/2026', product: 'Voucher XL 5GB', type: 'Voucher', amount: 'Rp 37.000', status: 'Selesai', paymentMethod: 'Tunai', notes: '' }
-]);
+let transactions = $state<Transaction[]>([]);
 let users = $state<User[]>([
   {
     id: 1,
@@ -336,7 +607,7 @@ const descriptions: Record<string, string> = {
   Pengguna: 'Kelola akun Admin dan Karyawan.'
 };
 
-const transactionTypes = ['Semua Jenis', 'Pulsa', 'Kuota', 'Voucher', 'Fisik'] as const;
+const transactionTypes = ['Semua Jenis', 'Pulsa', 'Kuota', 'Voucher', 'Top Up', 'Transfer', 'Fisik'] as const;
 
 // Transaksi state
 let searchQuery = $state('');
@@ -349,6 +620,25 @@ let deletingTransactionId = $state<number | null>(null);
 // Form state for add/edit
 let formDate = $state('');
 let formProduct = $state('');
+let formStockProductId = $state<number | null>(null);
+let formStockQuantity = $state('1');
+
+type PhysicalStock = {
+  id: number;
+  productName: string;
+  category: string | null;
+  quantity: number;
+  purchasePrice: number;
+  sellingPrice: number;
+};
+
+type Voucher = {
+  id: number;
+  name: string;
+  quantity: number;
+};
+
+
 let formType = $state('Pulsa');
 let formAmount = $state('');
 let formStatus = $state('Selesai');
@@ -371,102 +661,109 @@ let filteredTx = $derived.by(() => {
 
 
 function openTopUpModal(): void {
-  topUpProvider = 'BRI';
+  topUpProvider = bankAccounts[0]?.bankName ?? 'BRI';
   topUpAmount = '';
-  topUpDate = new Date().toISOString().split('T')[0];
   showTopUpModal = true;
 }
 
-function saveTopUp(): void {
-  if (!topUpAmount || Number(topUpAmount) <= 0 || !topUpDate) return;
+async function saveTopUp(): Promise<void> {
+  if (topUpSaving) return;
 
   const amount = Number(topUpAmount);
 
-  const selectedBank = digitalBalances.find(
-    (item) => item.bank === topUpProvider
-  );
+  if (!topUpAmount || !Number.isInteger(amount) || amount <= 0) {
+    alert('Nominal modal harus berupa bilangan bulat lebih dari 0.');
+    return;
+  }
 
-  if (!selectedBank) return;
+  const account = bankAccounts.find((item) => item.bankName === topUpProvider);
 
-  const beforeBalance = selectedBank.balance;
-  const afterBalance = beforeBalance + amount;
+  if (!account) {
+    alert(`Rekening ${topUpProvider} tidak ditemukan.`);
+    return;
+  }
 
-  // Perbarui saldo rekening
-  digitalBalances = digitalBalances.map((item) => {
-    if (item.bank === topUpProvider) {
-      return {
-        ...item,
-        balance: afterBalance
-      };
+  topUpSaving = true;
+
+  try {
+    const response = await fetch(`/api/balances/${account.id}/topup`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`
+      },
+      body: JSON.stringify({
+        amount,
+        description: 'Penambahan modal'
+      })
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal menambah modal');
     }
 
-    return item;
-  });
-
-  // Catat riwayat penambahan modal
-  balanceHistory.push({
-    id: nextBalanceHistoryId++,
-    bank: topUpProvider,
-    date: topUpDate,
-    type: 'Masuk',
-    description: 'Penambahan modal',
-    amount: amount,
-    beforeBalance: beforeBalance,
-    afterBalance: afterBalance
-  });
-
-  showTopUpModal = false;
+    showTopUpModal = false;
+    await loadBalances(accessToken);
+  } catch (error) {
+    console.error('Gagal menambah modal:', error);
+    alert(error instanceof Error ? error.message : 'Gagal menambah modal rekening.');
+  } finally {
+    topUpSaving = false;
+  }
 }
-function openEditBalanceModal(id: number): void {
-  const history = balanceHistory.find((item) => item.id === id);
 
-  if (!history) return;
-
-  editingBalanceId = id;
-  editBalanceAmount = String(history.amount);
-  editBalanceDate = history.date;
-  showEditBalanceModal = true;
+function openAdjustModal(accountId: number): void {
+  adjustAccountId = accountId;
+  adjustAmount = '';
+  adjustReason = '';
+  showAdjustModal = true;
 }
-function saveEditBalance(): void {
-  if (
-    editingBalanceId === null ||
-    !editBalanceAmount ||
-    Number(editBalanceAmount) <= 0 ||
-    !editBalanceDate
-  ) return;
 
-  const historyIndex = balanceHistory.findIndex(
-    (item) => item.id === editingBalanceId
-  );
+async function saveAdjust(): Promise<void> {
+  if (adjustSaving || adjustAccountId === null) return;
 
-  if (historyIndex === -1) return;
+  const amount = Number(adjustAmount);
+  const reason = adjustReason.trim();
 
-  const history = balanceHistory[historyIndex];
-  const newAmount = Number(editBalanceAmount);
-  const difference = newAmount - history.amount;
+  if (!adjustAmount || !Number.isInteger(amount) || amount === 0) {
+    alert('Nominal koreksi harus berupa bilangan bulat dan tidak boleh 0.');
+    return;
+  }
 
-  // Koreksi saldo rekening sesuai selisih nominal
-  digitalBalances = digitalBalances.map((item) => {
-    if (item.bank === history.bank) {
-      return {
-        ...item,
-        balance: item.balance + difference
-      };
+  if (reason.length < 3) {
+    alert('Alasan koreksi minimal 3 huruf.');
+    return;
+  }
+
+  adjustSaving = true;
+
+  try {
+    const response = await fetch(`/api/balances/${adjustAccountId}/adjust`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`
+      },
+      body: JSON.stringify({ amount, reason })
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal melakukan koreksi saldo');
     }
 
-    return item;
-  });
-
-  // Perbarui data riwayat
-  balanceHistory[historyIndex] = {
-    ...history,
-    amount: newAmount,
-    date: editBalanceDate,
-    afterBalance: history.afterBalance + difference
-  };
-
-  showEditBalanceModal = false;
-  editingBalanceId = null;
+    showAdjustModal = false;
+    adjustAccountId = null;
+    await loadBalances(accessToken);
+  } catch (error) {
+    console.error('Gagal melakukan koreksi saldo:', error);
+    alert(error instanceof Error ? error.message : 'Gagal melakukan koreksi saldo.');
+  } finally {
+    adjustSaving = false;
+  }
 }
 function openAddModal(): void {
   formDate = new Date().toISOString().split('T')[0];
@@ -541,49 +838,131 @@ function closeModal(): void {
   editingTransaction = null;
   viewingTransaction = null;
   deletingTransactionId = null;
+
+  formProduct = '';
+  formStockProductId = null;
+  formStockQuantity = '1';
+  formAmount = '';
+  formNotes = '';
 }
 
-function saveTransaction(): void {
-  if (!formProduct || !formAmount || !formDate) return;
 
-  const amountFormatted = 'Rp ' + formAmount.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+async function saveTransaction(): Promise<void> {
+  if (!formProduct.trim() || !formAmount || !formDate) {
+    alert('Lengkapi data transaksi terlebih dahulu.');
+    return;
+  }
+
+  if (
+    (formType === 'Fisik' || formType === 'Voucher') &&
+    !formStockProductId
+  ) {
+    alert(
+      formType === 'Voucher'
+        ? 'Pilih stok voucher terlebih dahulu.'
+        : 'Pilih barang fisik terlebih dahulu.'
+    );
+    return;
+  }
+
+  if (
+    (formType === 'Fisik' || formType === 'Voucher') &&
+    (!formStockQuantity || Number(formStockQuantity) < 1)
+  ) {
+    alert('Jumlah stok harus minimal 1.');
+    return;
+  }
 
   const currentEditing = editingTransaction;
 
-if (currentEditing !== null) {
-  const idx = transactions.findIndex(t => t.id === currentEditing.id);
-    if (idx !== -1) {
-      transactions[idx] = {
-        ...currentEditing,
-        date: formDate,
-        product: formProduct,
+  const url = currentEditing
+    ? `/api/transactions/${currentEditing.id}`
+    : '/api/transactions';
+
+  const method = currentEditing ? 'PUT' : 'POST';
+
+  try {
+    const response = await fetch(url, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`
+      },
+      body: JSON.stringify({
+        product: formProduct.trim(),
         type: formType,
-        amount: amountFormatted,
+        amount: Number(formAmount.replace(/\D/g, '')),
         status: formStatus,
         paymentMethod: formPaymentMethod,
-        notes: formNotes
-      };
-    }
-  } else {
-    transactions.push({
-      id: nextId++,
-      date: formDate,
-      product: formProduct,
-      type: formType,
-      amount: amountFormatted,
-      status: formStatus,
-      paymentMethod: formPaymentMethod,
-      notes: formNotes
+        notes: formNotes,
+
+        stockProductId:
+          formType === 'Fisik' || formType === 'Voucher'
+            ? Number(formStockProductId)
+            : undefined,
+
+        stockQuantity:
+          formType === 'Fisik' || formType === 'Voucher'
+            ? Number(formStockQuantity)
+            : undefined
+      })
     });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal menyimpan transaksi');
+    }
+
+    await loadTransactions(accessToken);
+    await loadBalances(accessToken);
+    await loadPhysicalStocks(accessToken);
+    await loadVoucherStocks(accessToken);
+
+    closeModal();
+
+  } catch (error) {
+    console.error('Gagal menyimpan transaksi:', error);
+    alert(
+      error instanceof Error
+        ? error.message
+        : 'Terjadi kesalahan saat menyimpan transaksi'
+    );
   }
-  closeModal();
 }
 
-function confirmDelete(): void {
-  if (deletingTransactionId !== null) {
-    transactions = transactions.filter(t => t.id !== deletingTransactionId);
+
+async function confirmDelete(): Promise<void> {
+  if (deletingTransactionId === null) return;
+
+  try {
+    const response = await fetch(
+      `/api/transactions/${deletingTransactionId}`,
+      {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${accessToken}`
+        }
+      }
+    );
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal menghapus transaksi');
+    }
+
+    await loadTransactions(accessToken);
+    closeModal();
+
+  } catch (error) {
+    console.error('Gagal menghapus transaksi:', error);
+    alert(
+      error instanceof Error
+        ? error.message
+        : 'Terjadi kesalahan saat menghapus transaksi'
+    );
   }
-  closeModal();
 }
 
 function formatCurrency(val: string): string {
@@ -600,69 +979,146 @@ let activeStockTab = $state('Saldo Digital');
 let showTopUpModal = $state(false);
 let topUpProvider = $state('BRI');
 let topUpAmount = $state('');
-let topUpDate = $state('');
-let digitalBalances = $state([
-  { bank: 'BRI', accountNumber: '1234567890', balance: 3000000 },
-  { bank: 'BCA', accountNumber: '0987654321', balance: 3500000 },
-  { bank: 'Mandiri', accountNumber: '1122334455', balance: 2000000 }
-]);
-let balanceHistory = $state<
-  {
-    id: number;
-    bank: string;
-    date: string;
-    type: string;
-    description: string;
-    amount: number;
-    beforeBalance: number;
-    afterBalance: number;
-  }[]
->([]);
+let topUpSaving = $state(false);
 
-let nextBalanceHistoryId = $state(1);
-let showEditBalanceModal = $state(false);
-let editingBalanceId = $state<number | null>(null);
-let editBalanceAmount = $state('');
-let editBalanceDate = $state('');
+let showAdjustModal = $state(false);
+let adjustAccountId = $state<number | null>(null);
+let adjustAmount = $state('');
+let adjustReason = $state('');
+let adjustSaving = $state(false);
+let adjustAccount = $derived(
+  bankAccounts.find((item) => item.id === adjustAccountId) ?? null
+);
 
-let voucherStocks = $state([
-  { name: 'Voucher XL 5GB', quantity: 12, expiry: '06/12/2026', status: 'Segera Kedaluwarsa' },
-  { name: 'Voucher Telkomsel 10GB', quantity: 20, expiry: '15/12/2026', status: 'Normal' },
-  { name: 'Voucher Indosat 8GB', quantity: 15, expiry: '20/12/2026', status: 'Normal' }
-]);
+
+type VoucherStock = {
+  id: number;
+  productName: string;
+  provider: string;
+  quota: string | null;
+  quantity: number;
+  price: number;
+  expiryDate: string | null;
+};
+
+let voucherStocks = $state<VoucherStock[]>([]);
 let showVoucherModal = $state(false);
 let voucherName = $state('');
+let voucherProvider = $state('');
+let voucherQuota = $state('');
 let voucherQuantity = $state('');
+let voucherPrice = $state('');
 let voucherExpiry = $state('');
+let editingVoucherId = $state<number | null>(null);
 
 function openVoucherModal(): void {
   voucherName = '';
+  voucherProvider = '';
+  voucherQuota = '';
   voucherQuantity = '';
+  voucherPrice = '';
   voucherExpiry = '';
+  editingVoucherId = null;
   showVoucherModal = true;
 }
 
-function saveVoucherStock(): void {
-  if (!voucherName || !voucherQuantity || !voucherExpiry) return;
+function openEditVoucherModal(id: number): void {
+  const item = voucherStocks.find(voucher => voucher.id === id);
+  if (!item) return;
 
-  voucherStocks = [
-    ...voucherStocks,
-    {
-      name: voucherName,
-      quantity: Number(voucherQuantity),
-      expiry: new Date(voucherExpiry).toLocaleDateString('id-ID'),
-      status: 'Normal'
-    }
-  ];
+  editingVoucherId = item.id;
+  voucherName = item.productName;
+  voucherProvider = item.provider;
+  voucherQuota = item.quota ?? '';
+  voucherQuantity = String(item.quantity);
+  voucherPrice = String(item.price);
+  voucherExpiry = item.expiryDate
+    ? item.expiryDate.slice(0, 10)
+    : '';
 
-  showVoucherModal = false;
+  showVoucherModal = true;
 }
 
-let physicalStocks = $state([
-  { name: 'Casing HP', quantity: 15, status: 'Normal' },
-  { name: 'Headset Bluetooth', quantity: 8, status: 'Normal' },
-  { name: 'Charger Type-C', quantity: 5, status: 'Dead Stock' }
-]);
+async function saveVoucherStock(): Promise<void> {
+  if (
+    !voucherName.trim() ||
+    !voucherProvider.trim() ||
+    !voucherQuantity ||
+    Number(voucherQuantity) < 0
+  ) {
+    alert('Nama, provider, dan jumlah voucher harus diisi dengan benar.');
+    return;
+  }
+
+  const isEditing = editingVoucherId !== null;
+
+  try {
+    const response = await fetch(
+      isEditing
+        ? `/api/vouchers/${editingVoucherId}`
+        : '/api/vouchers',
+      {
+        method: isEditing ? 'PUT' : 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`
+        },
+        body: JSON.stringify({
+          productName: voucherName.trim(),
+          provider: voucherProvider.trim(),
+          quota: voucherQuota.trim() || undefined,
+          quantity: Number(voucherQuantity),
+          price: Number(voucherPrice) || 0,
+          expiryDate: voucherExpiry || undefined
+        })
+      }
+    );
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal menyimpan voucher');
+    }
+
+    await loadVoucherStocks(accessToken);
+
+    showVoucherModal = false;
+    editingVoucherId = null;
+
+    alert(result.message);
+  } catch (error) {
+    console.error('Gagal menyimpan voucher:', error);
+    alert(error instanceof Error ? error.message : 'Terjadi kesalahan.');
+  }
+}
+
+async function deleteVoucherStock(id: number): Promise<void> {
+  if (!confirm('Yakin ingin menghapus voucher ini?')) return;
+
+  try {
+    const response = await fetch(`/api/vouchers/${id}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${accessToken}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal menghapus voucher');
+    }
+
+    await loadVoucherStocks(accessToken);
+    alert(result.message);
+  } catch (error) {
+    console.error('Gagal menghapus voucher:', error);
+    alert(error instanceof Error ? error.message : 'Terjadi kesalahan.');
+  }
+}
+
+
+let physicalStocks = $state<PhysicalStock[]>([]);
 
 let showPhysicalModal = $state(false);
 let physicalName = $state('');
@@ -672,36 +1128,85 @@ let editingPhysicalIndex = $state<number | null>(null);
 function openPhysicalModal(): void {
   physicalName = '';
   physicalQuantity = '';
+  editingPhysicalIndex = null;
   showPhysicalModal = true;
 }
 function openEditPhysicalModal(index: number): void {
   const item = physicalStocks[index];
 
   editingPhysicalIndex = index;
-  physicalName = item.name;
+  physicalName = item.productName;
   physicalQuantity = String(item.quantity);
   showPhysicalModal = true;
 }
 
-function savePhysicalStock(): void {
-  if (!physicalName || !physicalQuantity || Number(physicalQuantity) <= 0) return;
-
-  const updatedItem = {
-    name: physicalName,
-    quantity: Number(physicalQuantity),
-    status: Number(physicalQuantity) <= 5 ? 'Stok Menipis' : 'Normal'
-  };
-
-  if (editingPhysicalIndex !== null) {
-    physicalStocks = physicalStocks.map((item, index) =>
-      index === editingPhysicalIndex ? updatedItem : item
-    );
-  } else {
-    physicalStocks = [...physicalStocks, updatedItem];
+async function savePhysicalStock(): Promise<void> {
+  if (!physicalName.trim() || !physicalQuantity || Number(physicalQuantity) <= 0) {
+    alert('Nama dan jumlah stok harus diisi.');
+    return;
   }
 
-  showPhysicalModal = false;
-  editingPhysicalIndex = null;
+  const isEditing = editingPhysicalIndex !== null;
+
+  const url = isEditing
+    ? `/api/physical-stocks/${physicalStocks[editingPhysicalIndex!].id}`
+    : '/api/physical-stocks';
+
+  const method = isEditing ? 'PUT' : 'POST';
+
+  try {
+    const response = await fetch(url, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`
+      },
+      body: JSON.stringify({
+        productName: physicalName.trim(),
+        quantity: Number(physicalQuantity)
+      })
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal menyimpan barang fisik');
+    }
+
+    await loadPhysicalStocks(accessToken);
+
+    showPhysicalModal = false;
+    editingPhysicalIndex = null;
+
+    alert(result.message);
+  } catch (error) {
+    console.error('Gagal menyimpan barang fisik:', error);
+    alert(error instanceof Error ? error.message : 'Terjadi kesalahan.');
+  }
+}
+async function deletePhysicalStock(id: number): Promise<void> {
+  if (!confirm('Yakin ingin menghapus barang ini?')) return;
+
+  try {
+    const response = await fetch(`/api/physical-stocks/${id}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${accessToken}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal menghapus barang fisik');
+    }
+
+    await loadPhysicalStocks(accessToken);
+    alert(result.message);
+  } catch (error) {
+    console.error('Gagal menghapus barang fisik:', error);
+    alert(error instanceof Error ? error.message : 'Terjadi kesalahan.');
+  }
 }
 function markAllNotificationsRead(): void {
   alerts = alerts.map((alert) => ({
@@ -719,6 +1224,9 @@ function markNotificationRead(id: number): void {
 }
 </script>
 
+{#if !isAuthenticated}
+  <Login onLogin={handleLogin} />
+{:else}
 <div class="app-layout">
   <aside class="sidebar">
     <div class="brand">
@@ -757,7 +1265,7 @@ function markNotificationRead(id: number): void {
 </button>
       <button
   class="nav-item"
-  onclick={() => alert('Fitur logout akan diaktifkan setelah sistem autentikasi selesai.')}
+  onclick={handleLogout}
 >
   <span class="nav-icon">⇥</span>
   Keluar
@@ -779,7 +1287,7 @@ function markNotificationRead(id: number): void {
       <div class="topbar-right">
         <span class="date-label">▦ &nbsp; 3 Desember 2026</span>
         <div class="avatar">NL</div>
-        <span class="user-name">Nada⌄</span>
+        <span class="user-name">{employeeName}⌄</span>
       </div>
     </header>
 
@@ -847,16 +1355,20 @@ function markNotificationRead(id: number): void {
               </div>
             </div>
 
-            {#each stock as item}
-              <div class="stock-row">
-                <div class="stock-icon {item.color}">{item.icon}</div>
-                <div class="stock-details">
-                  <strong>{item.name}</strong>
-                  <small>{item.amount}</small>
-                </div>
-                <span class="status {item.color}">{item.status}</span>
-              </div>
-            {/each}
+            
+{#each bankAccounts as account}
+  <div class="stock-row">
+    <div class="stock-icon">
+      ▣
+    </div>
+    <div class="stock-details">
+      <strong>{account.bankName}</strong>
+      <small>{formatCurrency(String(account.balance))}</small>
+    </div>
+    <span class="status">Saldo Digital</span>
+  </div>
+{/each}
+
           </article>
         </div>
 
@@ -1094,12 +1606,12 @@ function markNotificationRead(id: number): void {
             <article class="panel stock-summary-card">
               <span>Total Saldo Digital</span>
               <h2>
-  Rp {digitalBalances.reduce(
+  Rp {bankAccounts.reduce(
     (total, item) => total + item.balance,
     0
   ).toLocaleString('id-ID')}
 </h2>
-              <small>↑ 5% dibanding sebelumnya</small>
+              <small>Total dari semua rekening</small>
             </article>
 
             <article class="panel stock-summary-card">
@@ -1145,10 +1657,10 @@ function markNotificationRead(id: number): void {
       </tr>
     </thead>
     <tbody>
-      {#each digitalBalances as item}
+      {#each bankAccounts as item}
         <tr>
-          <td>{item.bank}</td>
-          <td>{item.accountNumber}</td>
+          <td>{item.bankName}</td>
+          <td>{item.accountNumber ?? '-'}</td>
           <td>Rp {item.balance.toLocaleString('id-ID')}</td>
           <td>
             <span class="status-badge">
@@ -1163,7 +1675,7 @@ function markNotificationRead(id: number): void {
       title="Tambah modal"
       onclick={() => {
         openTopUpModal();
-        topUpProvider = item.bank;
+        topUpProvider = item.bankName;
       }}
     >
       ＋
@@ -1171,24 +1683,20 @@ function markNotificationRead(id: number): void {
 
     <button
       class="stock-action-button edit"
-      title="Edit riwayat modal"
-      onclick={() => {
-        const latestHistory = [...balanceHistory]
-          .reverse()
-          .find((history) => history.bank === item.bank);
-
-        if (latestHistory) {
-          openEditBalanceModal(latestHistory.id);
-        } else {
-          alert('Belum ada riwayat penambahan modal untuk rekening ini.');
-        }
-      }}
+      title="Koreksi saldo"
+      onclick={() => openAdjustModal(item.id)}
     >
       ✎
     </button>
   </div>
   {/if}
 </td>
+        </tr>
+      {:else}
+        <tr>
+          <td colspan="5" style="text-align: center;">
+            Belum ada data rekening
+          </td>
         </tr>
       {/each}
     </tbody>
@@ -1216,18 +1724,18 @@ function markNotificationRead(id: number): void {
         </tr>
       </thead>
       <tbody>
-        {#each [...balanceHistory].reverse() as item}
+        {#each balanceHistory as item (item.bankAccountId + '-' + item.id)}
           <tr>
-            <td>{item.date}</td>
-            <td>{item.bank}</td>
-            <td>{item.description}</td>
-            <td>Rp {item.beforeBalance.toLocaleString('id-ID')}</td>
+            <td>{formatMovementDate(item.createdAt)}</td>
+            <td>{item.bankName}</td>
+            <td>{item.description || movementTypeLabel(item.type)}</td>
+            <td>Rp {item.balanceBefore.toLocaleString('id-ID')}</td>
             <td>
-              <span class="status-badge status-selesai">
-                + Rp {item.amount.toLocaleString('id-ID')}
+              <span class="status-badge {isMovementIn(item) ? 'status-selesai' : 'status-gagal'}">
+                {isMovementIn(item) ? '+' : '-'} Rp {item.amount.toLocaleString('id-ID')}
               </span>
             </td>
-            <td>Rp {item.afterBalance.toLocaleString('id-ID')}</td>
+            <td>Rp {item.balanceAfter.toLocaleString('id-ID')}</td>
           </tr>
         {:else}
           <tr>
@@ -1248,9 +1756,11 @@ function markNotificationRead(id: number): void {
                 <p>Pantau jumlah dan masa berlaku voucher</p>
               </div>
               {#if isAdmin}
-              <button class="primary-button" onclick={openVoucherModal}>
-                + Tambah Stok
-              </button>
+              {#if isAdmin}
+  <button class="primary-button" onclick={openVoucherModal}>
+    + Tambah Stok
+  </button>
+{/if}
               {/if}
             </div>
 
@@ -1265,16 +1775,52 @@ function markNotificationRead(id: number): void {
                   </tr>
                 </thead>
                 <tbody>
-                  {#each voucherStocks as item}
-                    <tr>
-                      <td>{item.name}</td>
-                      <td>{item.quantity} item</td>
-                      <td>{item.expiry}</td>
-                      <td>
-                        <span class="status-badge">{item.status}</span>
-                      </td>
-                    </tr>
-                  {/each}
+                  
+{#each voucherStocks as item}
+  <tr>
+    <td>{item.productName}</td>
+    <td>{item.provider}</td>
+    <td>{item.quota ?? '-'}</td>
+    <td>{item.quantity} item</td>
+    <td>
+      {item.expiryDate
+        ? new Date(item.expiryDate).toLocaleDateString('id-ID')
+        : '-'}
+    </td>
+    <td>
+      <span class="status-badge">
+        {item.quantity <= 5
+          ? 'Stok Menipis'
+          : item.expiryDate && new Date(item.expiryDate) <= new Date()
+            ? 'Kedaluwarsa'
+            : 'Normal'}
+      </span>
+    </td>
+
+    {#if isAdmin}
+      <td>
+        <div class="stock-action-buttons">
+          <button
+            class="stock-action-button edit"
+            title="Edit voucher"
+            onclick={() => openEditVoucherModal(item.id)}
+          >
+            ✎
+          </button>
+
+          <button
+            class="stock-action-button delete"
+            title="Hapus voucher"
+            onclick={() => deleteVoucherStock(item.id)}
+          >
+            🗑
+          </button>
+        </div>
+      </td>
+    {/if}
+  </tr>
+{/each}
+
                 </tbody>
               </table>
             </div>
@@ -1289,9 +1835,11 @@ function markNotificationRead(id: number): void {
                 <p>Pantau jumlah dan pergerakan barang</p>
               </div>
               {#if isAdmin}
-              <button class="primary-button" onclick={openPhysicalModal}>
+              {#if isAdmin}
+  <button class="primary-button" onclick={openPhysicalModal}>
     + Tambah Stok
   </button>
+{/if}
   {/if}
             </div>
 
@@ -1311,35 +1859,39 @@ function markNotificationRead(id: number): void {
                 <tbody>
                   {#each physicalStocks as item}
   <tr>
-    <td>{item.name}</td>
+    <td>{item.productName}</td>
     <td>{item.quantity} item</td>
     <td>
-      <span class="status-badge">{item.status}</span>
+      <span class="status-badge">
+        {item.quantity <= 5 ? 'Stok Menipis' : 'Normal'}
+      </span>
     </td>
+
     {#if isAdmin}
       <td>
-  <div class="stock-action-buttons">
-    <button
-      class="stock-action-button edit"
-      title="Edit stok"
-      onclick={() => openEditPhysicalModal(physicalStocks.indexOf(item))}
-    >
-      ✎
-    </button>
+        <div class="stock-action-buttons">
+          {#if isAdmin}
+  <button
+    class="stock-action-button edit"
+    title="Edit stok"
+    onclick={() => openEditPhysicalModal(physicalStocks.indexOf(item))}
+  >
+    ✎
+  </button>
+{/if}
 
-    <button
-      class="stock-action-button delete"
-      title="Hapus stok"
-      onclick={() => {
-        physicalStocks = physicalStocks.filter(stock => stock !== item);
-      }}
-    >
-      🗑
-    </button>
-  </div>
-</td>
+          {#if isAdmin}
+  <button
+    class="stock-action-button delete"
+    title="Hapus stok"
+    onclick={() => deletePhysicalStock(item.id)}
+  >
+    🗑
+  </button>
+{/if}
+        </div>
+      </td>
     {/if}
-    
   </tr>
 {/each}
                 </tbody>
@@ -1806,15 +2358,10 @@ function markNotificationRead(id: number): void {
         <div class="form-group">
 <label>Rekening Bank</label>
 <select bind:value={topUpProvider}>
-  <option value="BRI">BRI</option>
-  <option value="BCA">BCA</option>
-  <option value="Mandiri">Mandiri</option>
+  {#each bankAccounts as account}
+    <option value={account.bankName}>{account.bankName}</option>
+  {/each}
 </select>
-        </div>
-
-        <div class="form-group">
-          <label>Tanggal Penambahan Modal</label>
-          <input type="date" bind:value={topUpDate} />
         </div>
 
         <div class="form-group">
@@ -1828,20 +2375,27 @@ function markNotificationRead(id: number): void {
         <button
   class="primary-button"
   onclick={saveTopUp}
-  disabled={!topUpAmount || Number(topUpAmount) <= 0}
+  disabled={!topUpAmount || Number(topUpAmount) <= 0 || topUpSaving}
 >
-  Simpan Modal
+  {topUpSaving ? 'Menyimpan...' : 'Simpan Modal'}
 </button>
       </div>
     </div>
   </div>
 {/if}
+
 {#if showVoucherModal}
   <div class="modal-overlay">
     <div class="modal">
       <div class="modal-header">
-        <h3>Tambah Stok Voucher / Kuota</h3>
-        <button class="modal-close" onclick={() => showVoucherModal = false}>✕</button>
+        <h3>
+          {editingVoucherId !== null
+            ? 'Edit Stok Voucher / Kuota'
+            : 'Tambah Stok Voucher / Kuota'}
+        </h3>
+        <button class="modal-close" onclick={() => showVoucherModal = false}>
+          ✕
+        </button>
       </div>
 
       <div class="modal-body">
@@ -1855,12 +2409,40 @@ function markNotificationRead(id: number): void {
         </div>
 
         <div class="form-group">
+          <label>Provider</label>
+          <input
+            type="text"
+            bind:value={voucherProvider}
+            placeholder="Contoh: XL, Telkomsel, Indosat"
+          />
+        </div>
+
+        <div class="form-group">
+          <label>Kuota</label>
+          <input
+            type="text"
+            bind:value={voucherQuota}
+            placeholder="Contoh: 10GB"
+          />
+        </div>
+
+        <div class="form-group">
           <label>Jumlah Stok</label>
           <input
             type="number"
-            min="1"
+            min="0"
             bind:value={voucherQuantity}
             placeholder="Contoh: 20"
+          />
+        </div>
+
+        <div class="form-group">
+          <label>Harga</label>
+          <input
+            type="number"
+            min="0"
+            bind:value={voucherPrice}
+            placeholder="Contoh: 25000"
           />
         </div>
 
@@ -1871,63 +2453,86 @@ function markNotificationRead(id: number): void {
       </div>
 
       <div class="modal-footer">
-        <button class="secondary-button" onclick={() => showVoucherModal = false}>
+        <button
+          class="secondary-button"
+          onclick={() => showVoucherModal = false}
+        >
           Batal
         </button>
+
         <button
           class="primary-button"
           onclick={saveVoucherStock}
-          disabled={!voucherName || !voucherQuantity || Number(voucherQuantity) <= 0 || !voucherExpiry}
+          disabled={!voucherName.trim() || !voucherProvider.trim() || !voucherQuantity || Number(voucherQuantity) < 0}
         >
-          Simpan Stok
+          {editingVoucherId !== null ? 'Simpan Perubahan' : 'Simpan Stok'}
         </button>
       </div>
     </div>
   </div>
 {/if}
-{#if showEditBalanceModal}
+
+{#if showAdjustModal}
   <div class="modal-overlay">
     <div class="modal">
       <div class="modal-header">
-        <h3>Edit Riwayat Penambahan Modal</h3>
+        <h3>Koreksi Saldo Rekening</h3>
         <button
           class="modal-close"
-          onclick={() => showEditBalanceModal = false}
+          onclick={() => showAdjustModal = false}
         >
           ✕
         </button>
       </div>
 
       <div class="modal-body">
+        {#if adjustAccount}
+          <div class="form-group">
+            <label>Rekening</label>
+            <p>
+              {adjustAccount.bankName} — saldo saat ini
+              Rp {adjustAccount.balance.toLocaleString('id-ID')}
+            </p>
+          </div>
+        {/if}
+
         <div class="form-group">
-          <label>Tanggal Penambahan Modal</label>
-          <input type="date" bind:value={editBalanceDate} />
+          <label>Nominal Koreksi (Rp)</label>
+          <input
+            type="number"
+            bind:value={adjustAmount}
+            placeholder="Contoh: -50000 (kurangi) atau 50000 (tambah)"
+          />
         </div>
 
         <div class="form-group">
-          <label>Nominal Modal (Rp)</label>
+          <label>Alasan Koreksi</label>
           <input
-            type="number"
-            min="1"
-            bind:value={editBalanceAmount}
-            placeholder="Masukkan nominal modal"
+            type="text"
+            maxlength="200"
+            bind:value={adjustReason}
+            placeholder="Contoh: Salah ketik nominal top up"
           />
         </div>
+
+        <small>
+          Riwayat lama tidak diubah. Koreksi dicatat sebagai baris baru di riwayat saldo.
+        </small>
       </div>
 
       <div class="modal-footer">
         <button
           class="secondary-button"
-          onclick={() => showEditBalanceModal = false}
+          onclick={() => showAdjustModal = false}
         >
           Batal
         </button>
         <button
           class="primary-button"
-          onclick={saveEditBalance}
-          disabled={!editBalanceAmount || Number(editBalanceAmount) <= 0 || !editBalanceDate}
+          onclick={saveAdjust}
+          disabled={!adjustAmount || Number(adjustAmount) === 0 || adjustReason.trim().length < 3 || adjustSaving}
         >
-          Simpan Perubahan
+          {adjustSaving ? 'Menyimpan...' : 'Simpan Koreksi'}
         </button>
       </div>
     </div>
@@ -1937,7 +2542,9 @@ function markNotificationRead(id: number): void {
   <div class="modal-overlay">
     <div class="modal">
       <div class="modal-header">
-        <h3>Tambah Stok Barang Fisik</h3>
+        <h3>
+  {editingPhysicalIndex !== null ? 'Edit Stok Barang Fisik' : 'Tambah Stok Barang Fisik'}
+</h3>
         <button class="modal-close" onclick={() => showPhysicalModal = false}>✕</button>
       </div>
 
@@ -2001,16 +2608,78 @@ function markNotificationRead(id: number): void {
 
         <div class="form-group">
           <label for="form-product">Produk</label>
-          <input id="form-product" type="text" bind:value={formProduct} placeholder="Contoh: Pulsa Telkomsel 25K" />
+          
+{#if formType === 'Fisik'}
+  <select
+    id="form-product"
+    bind:value={formStockProductId}
+    onchange={() => {
+      const selected = physicalStocks.find(
+        (item) => item.id === Number(formStockProductId)
+      );
+
+      formProduct = selected?.productName ?? '';
+    }}
+  >
+    <option value="">Pilih barang fisik</option>
+    {#each physicalStocks as item}
+      <option value={item.id}>
+        {item.productName} — Stok: {item.quantity}
+      </option>
+    {/each}
+  </select>
+{:else if formType === 'Voucher'}
+  <select
+    id="form-product"
+    bind:value={formStockProductId}
+    onchange={() => {
+      const selected = voucherStocks.find(
+        (item) => item.id === Number(formStockProductId)
+      );
+
+      formProduct = selected?.productName ?? '';
+    }}
+  >
+    <option value="">Pilih voucher</option>
+    {#each voucherStocks as item}
+      <option value={item.id}>
+        {item.productName} ({item.provider}) — Stok: {item.quantity}
+      </option>
+    {/each}
+  </select>
+{:else}
+
+  <input
+    id="form-product"
+    type="text"
+    bind:value={formProduct}
+    placeholder="Contoh: Pulsa Telkomsel 25K"
+  />
+{/if}
         </div>
+
+        {#if formType === 'Fisik' || formType === 'Voucher'}
+          <div class="form-group">
+            <label for="form-stock-quantity">Jumlah Stok Terjual</label>
+            <input
+              id="form-stock-quantity"
+              type="number"
+              min="1"
+              bind:value={formStockQuantity}
+              placeholder="Masukkan jumlah"
+            />
+          </div>
+        {/if}
 
         <div class="form-group">
           <label for="form-type">Jenis Transaksi</label>
-          <select id="form-type" bind:value={formType}>
-            {#each ['Pulsa', 'Kuota', 'Voucher', 'Fisik'] as type}
-              <option value={type}>{type}</option>
-            {/each}
-          </select>
+          
+<select id="form-type" bind:value={formType}>
+  {#each ['Pulsa', 'Kuota', 'Voucher', 'Top Up', 'Transfer', 'Fisik'] as type}
+    <option value={type}>{type}</option>
+  {/each}
+</select>
+
         </div>
 
         <div class="form-group">
@@ -2203,4 +2872,4 @@ if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(employeeEmail)) {
   
 {/if}
 </div>
-
+{/if}

@@ -1,0 +1,19 @@
+
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "Preserve",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["bun"]
+  },
+  "include": [
+    "index.ts",
+    "src/**/*.ts",
+    "drizzle.config.ts"
+  ]
+}

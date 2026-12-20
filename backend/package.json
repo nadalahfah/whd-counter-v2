@@ -1,0 +1,18 @@
+
+{
+  "scripts": {
+    "start": "bun run index.ts",
+    "check": "bunx tsc --noEmit"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.120.0",
+    "drizzle-orm": "^0.45.4",
+    "elysia": "^1.4.32",
+    "postgres": "^4.2.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.11",
+    "drizzle-kit": "^0.31.11"
+  }
+}
