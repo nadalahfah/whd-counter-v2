@@ -1,8 +1,7 @@
-
 import { Elysia, t } from 'elysia';
 import { eq, desc, and } from 'drizzle-orm';
 import { db } from '../db';
-import { vouchers, stockMovements } from '../db/schema';
+import { vouchers, stockMovements, auditLogs } from '../db/schema';
 import { authenticateUser, authorizeAdmin } from '../lib/auth';
 
 const idValidation = t.Object({
@@ -191,32 +190,75 @@ export const voucherRoutes = new Elysia({
         };
       }
 
-      const [data] = await db
-        .update(vouchers)
-        .set({
-          ...(body.productName !== undefined
-            ? { productName: body.productName.trim() }
-            : {}),
-          ...(body.provider !== undefined
-            ? { provider: body.provider.trim() }
-            : {}),
-          ...(body.quota !== undefined
-            ? { quota: body.quota.trim() }
-            : {}),
-          ...(body.quantity !== undefined
-            ? { quantity: body.quantity }
-            : {}),
-          ...(body.price !== undefined
-            ? { price: body.price }
-            : {}),
-          ...(body.expiryDate !== undefined
-            ? { expiryDate: body.expiryDate
-                ? new Date(body.expiryDate)
-                : null }
-            : {}),
-        })
-        .where(eq(vouchers.id, voucherId))
-        .returning();
+      const adminId = auth.user.id;
+
+      const data = await db.transaction(async (tx) => {
+        // Kunci baris supaya stok tidak berubah di tengah proses
+        const [current] = await tx
+          .select()
+          .from(vouchers)
+          .where(eq(vouchers.id, voucherId))
+          .for('update');
+
+        if (!current) return null;
+
+        const [updated] = await tx
+          .update(vouchers)
+          .set({
+            ...(body.productName !== undefined
+              ? { productName: body.productName.trim() }
+              : {}),
+            ...(body.provider !== undefined
+              ? { provider: body.provider.trim() }
+              : {}),
+            ...(body.quota !== undefined
+              ? { quota: body.quota.trim() }
+              : {}),
+            ...(body.quantity !== undefined
+              ? { quantity: body.quantity }
+              : {}),
+            ...(body.price !== undefined
+              ? { price: body.price }
+              : {}),
+            ...(body.expiryDate !== undefined
+              ? { expiryDate: body.expiryDate
+                  ? new Date(body.expiryDate)
+                  : null }
+              : {}),
+          })
+          .where(eq(vouchers.id, voucherId))
+          .returning();
+
+        // Jika jumlah stok diubah langsung, catat sebagai koreksi (audit trail)
+        if (body.quantity !== undefined && body.quantity !== current.quantity) {
+          const diff = body.quantity - current.quantity;
+
+          await tx.insert(stockMovements).values({
+            productType: 'VOUCHER',
+            productId: voucherId,
+            movementType: diff > 0 ? 'ADJUSTMENT_IN' : 'ADJUSTMENT_OUT',
+            quantity: Math.abs(diff),
+            description: `Koreksi stok manual: ${current.quantity} menjadi ${body.quantity}`,
+          });
+
+          await tx.insert(auditLogs).values({
+            profileId: adminId,
+            action: 'KOREKSI_STOK',
+            entity: 'vouchers',
+            description: (
+              `Koreksi stok voucher #${voucherId} "${current.productName}": ` +
+              `${current.quantity} menjadi ${body.quantity}`
+            ).slice(0, 500),
+          });
+        }
+
+        return updated;
+      });
+
+      if (!data) {
+        set.status = 404;
+        return { status: 'error', message: 'Voucher tidak ditemukan' };
+      }
 
       return {
         status: 'success',
@@ -303,7 +345,10 @@ export const voucherRoutes = new Elysia({
   })
 
   // POST: Penjualan voucher / pengurangan stok
-  .post('/:id/sell', async ({ headers, body, params, set }) => {
+  // DINONAKTIFKAN: penjualan harus lewat POST /transactions supaya saldo bank,
+  // admin fee, dan riwayat transaksi tercatat dengan benar.
+  // Jalur ini dulu mengurangi stok tanpa transaksi dan bisa dipakai Karyawan.
+  .post('/:id/sell', async ({ headers, set }) => {
     try {
       const auth = await authenticateUser(headers.authorization);
 
@@ -312,73 +357,19 @@ export const voucherRoutes = new Elysia({
         return { status: 'error', message: auth.message };
       }
 
-      const voucherId = Number(params.id);
-      const quantitySold = body.quantity;
-
-      const result = await db.transaction(async (tx) => {
-        const [voucher] = await tx
-          .select()
-          .from(vouchers)
-          .where(eq(vouchers.id, voucherId))
-          .for('update');
-
-        if (!voucher) {
-          return { error: 'Voucher tidak ditemukan', code: 404 as const };
-        }
-
-        if (
-          voucher.expiryDate &&
-          new Date(voucher.expiryDate).getTime() < Date.now()
-        ) {
-          return { error: 'Voucher sudah kedaluwarsa', code: 409 as const };
-        }
-
-        if (voucher.quantity < quantitySold) {
-          return {
-            error: 'Stok voucher tidak mencukupi',
-            code: 409 as const,
-          };
-        }
-
-        const remaining = voucher.quantity - quantitySold;
-
-        const [updatedVoucher] = await tx
-          .update(vouchers)
-          .set({ quantity: remaining })
-          .where(eq(vouchers.id, voucherId))
-          .returning();
-
-        await tx.insert(stockMovements).values({
-          productType: 'VOUCHER',
-          productId: voucherId,
-          movementType: 'SALE',
-          quantity: quantitySold,
-          description: 'Penjualan voucher',
-        });
-
-        return { updatedVoucher };
-      });
-
-      if ('error' in result) {
-        set.status = result.code;
-        return { status: 'error', message: result.error };
-      }
-
+      set.status = 410;
       return {
-        status: 'success',
-        message: 'Stok voucher berhasil dikurangi',
-        data: result.updatedVoucher,
+        status: 'error',
+        message:
+          'Endpoint ini sudah tidak dipakai. Catat penjualan lewat POST /transactions (jenis Voucher, status Selesai).',
       };
     } catch (error) {
-      console.error('POST sell voucher error:', error);
+      console.error('POST sell (dinonaktifkan) error:', error);
       set.status = 500;
-      return { status: 'error', message: 'Gagal menjual voucher' };
+      return { status: 'error', message: 'Terjadi kesalahan' };
     }
   }, {
     params: idValidation,
-    body: t.Object({
-      quantity: t.Integer({ minimum: 1 }),
-    }),
   })
 
   // GET: Riwayat pergerakan stok voucher

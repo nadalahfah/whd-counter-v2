@@ -1,8 +1,7 @@
-
 import { Elysia, t } from 'elysia';
 import { eq, desc, and } from 'drizzle-orm';
 import { db } from '../db';
-import { physicalStocks, stockMovements } from '../db/schema';
+import { physicalStocks, stockMovements, auditLogs } from '../db/schema';
 import { authenticateUser, authorizeAdmin } from '../lib/auth';
 
 const idValidation = t.Object({
@@ -186,27 +185,73 @@ export const physicalStockRoutes = new Elysia({
         };
       }
 
-      const [data] = await db
-        .update(physicalStocks)
-        .set({
-          ...(body.productName !== undefined
-            ? { productName: body.productName.trim() }
-            : {}),
-          ...(body.category !== undefined
-            ? { category: body.category.trim() }
-            : {}),
-          ...(body.quantity !== undefined
-            ? { quantity: body.quantity }
-            : {}),
-          ...(body.purchasePrice !== undefined
-            ? { purchasePrice: body.purchasePrice }
-            : {}),
-          ...(body.sellingPrice !== undefined
-            ? { sellingPrice: body.sellingPrice }
-            : {}),
-        })
-        .where(eq(physicalStocks.id, productId))
-        .returning();
+      const adminId = auth.user.id;
+
+      const data = await db.transaction(async (tx) => {
+        // Kunci baris supaya stok tidak berubah di tengah proses
+        const [current] = await tx
+          .select()
+          .from(physicalStocks)
+          .where(eq(physicalStocks.id, productId))
+          .for('update');
+
+        if (!current) return null;
+
+        const [updated] = await tx
+          .update(physicalStocks)
+          .set({
+            ...(body.productName !== undefined
+              ? { productName: body.productName.trim() }
+              : {}),
+            ...(body.category !== undefined
+              ? { category: body.category.trim() }
+              : {}),
+            ...(body.quantity !== undefined
+              ? { quantity: body.quantity }
+              : {}),
+            ...(body.purchasePrice !== undefined
+              ? { purchasePrice: body.purchasePrice }
+              : {}),
+            ...(body.sellingPrice !== undefined
+              ? { sellingPrice: body.sellingPrice }
+              : {}),
+          })
+          .where(eq(physicalStocks.id, productId))
+          .returning();
+
+        // Jika jumlah stok diubah langsung, catat sebagai koreksi (audit trail)
+        if (body.quantity !== undefined && body.quantity !== current.quantity) {
+          const diff = body.quantity - current.quantity;
+
+          await tx.insert(stockMovements).values({
+            productType: 'PHYSICAL',
+            productId,
+            movementType: diff > 0 ? 'ADJUSTMENT_IN' : 'ADJUSTMENT_OUT',
+            quantity: Math.abs(diff),
+            description: `Koreksi stok manual: ${current.quantity} menjadi ${body.quantity}`,
+          });
+
+          await tx.insert(auditLogs).values({
+            profileId: adminId,
+            action: 'KOREKSI_STOK',
+            entity: 'physical_stocks',
+            description: (
+              `Koreksi stok barang fisik #${productId} "${current.productName}": ` +
+              `${current.quantity} menjadi ${body.quantity}`
+            ).slice(0, 500),
+          });
+        }
+
+        return updated;
+      });
+
+      if (!data) {
+        set.status = 404;
+        return {
+          status: 'error',
+          message: 'Barang fisik tidak ditemukan',
+        };
+      }
 
       return {
         status: 'success',
@@ -303,7 +348,10 @@ export const physicalStockRoutes = new Elysia({
   })
 
   // POST: Penjualan barang fisik / pengurangan stok
-  .post('/:id/sell', async ({ headers, body, params, set }) => {
+  // DINONAKTIFKAN: penjualan harus lewat POST /transactions supaya saldo bank,
+  // admin fee, dan riwayat transaksi tercatat dengan benar.
+  // Jalur ini dulu mengurangi stok tanpa transaksi dan bisa dipakai Karyawan.
+  .post('/:id/sell', async ({ headers, set }) => {
     try {
       const auth = await authenticateUser(headers.authorization);
 
@@ -312,75 +360,19 @@ export const physicalStockRoutes = new Elysia({
         return { status: 'error', message: auth.message };
       }
 
-      const productId = Number(params.id);
-      const quantitySold = body.quantity;
-
-      const result = await db.transaction(async (tx) => {
-        const [product] = await tx
-          .select()
-          .from(physicalStocks)
-          .where(eq(physicalStocks.id, productId))
-          .for('update');
-
-        if (!product) {
-          return {
-            error: 'Barang fisik tidak ditemukan',
-            code: 404 as const,
-          };
-        }
-
-        if (product.quantity < quantitySold) {
-          return {
-            error: 'Stok barang fisik tidak mencukupi',
-            code: 409 as const,
-          };
-        }
-
-        const remaining = product.quantity - quantitySold;
-
-        const [updatedProduct] = await tx
-          .update(physicalStocks)
-          .set({ quantity: remaining })
-          .where(eq(physicalStocks.id, productId))
-          .returning();
-
-        await tx.insert(stockMovements).values({
-          productType: 'PHYSICAL',
-          productId,
-          movementType: 'SALE',
-          quantity: quantitySold,
-          description: 'Penjualan barang fisik',
-        });
-
-        return { updatedProduct };
-      });
-
-      if ('error' in result) {
-        set.status = result.code;
-        return {
-          status: 'error',
-          message: result.error,
-        };
-      }
-
-      return {
-        status: 'success',
-        message: 'Stok barang fisik berhasil dikurangi',
-        data: result.updatedProduct,
-      };
-    } catch (error) {
-      console.error('POST sell physical stock error:', error);
-      set.status = 500;
+      set.status = 410;
       return {
         status: 'error',
-        message: 'Gagal menjual barang fisik',
+        message:
+          'Endpoint ini sudah tidak dipakai. Catat penjualan lewat POST /transactions (jenis Fisik, status Selesai).',
       };
+    } catch (error) {
+      console.error('POST sell (dinonaktifkan) error:', error);
+      set.status = 500;
+      return { status: 'error', message: 'Terjadi kesalahan' };
     }
   }, {
     params: idValidation,
-    body: t.Object({
-      quantity: t.Integer({ minimum: 1 }),
-    }),
   })
 
   // GET: Riwayat pergerakan stok barang fisik
