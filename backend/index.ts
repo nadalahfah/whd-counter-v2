@@ -1,4 +1,3 @@
-
 import { Elysia, t } from 'elysia';
 import { supabase } from './src/lib/supabase';
 
@@ -10,6 +9,7 @@ import { notificationRoutes } from './src/routes/notifications';
 import { reportRoutes } from './src/routes/reports';
 import { userRoutes } from './src/routes/users';
 import { profileRoutes } from './src/routes/profile';
+import { googleAuthRoutes } from './src/routes/auth-google';
 
 const app = new Elysia()
   .use(transactionRoutes)
@@ -20,6 +20,7 @@ const app = new Elysia()
   .use(reportRoutes)
   .use(userRoutes)
   .use(profileRoutes)
+  .use(googleAuthRoutes)
 
   // Cek koneksi API
   .get('/', () => ({

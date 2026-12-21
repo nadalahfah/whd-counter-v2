@@ -1,5 +1,4 @@
-
-import { supabase } from './supabase';
+import { supabase, supabaseAdmin } from './supabase';
 
 export async function authenticateUser(
   authorization: string | undefined,
@@ -33,7 +32,10 @@ export async function authenticateUser(
       };
     }
 
-    const { data: profile, error: profileError } = await supabase
+    // Profil dibaca dengan hak server (supabaseAdmin), bukan dengan sesi
+    // pengguna lain yang kebetulan tersimpan di client biasa. Dengan begitu
+    // hasilnya selalu benar untuk siapa pun yang tokennya sedang diperiksa.
+    const { data: profile, error: profileError } = await supabaseAdmin
       .from('profiles')
       .select('name, role, is_active')
       .eq('id', user.id)
