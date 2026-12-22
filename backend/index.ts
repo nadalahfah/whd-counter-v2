@@ -1,5 +1,5 @@
 import { Elysia, t } from 'elysia';
-import { supabase } from './src/lib/supabase';
+import { supabase, supabaseAdmin } from './src/lib/supabase';
 
 import { transactionRoutes } from './src/routes/transactions';
 import { balanceRoutes } from './src/routes/balances';
@@ -44,7 +44,8 @@ const app = new Elysia()
         };
       }
 
-      const { data: profile, error: profileError } = await supabase
+      // Profil dibaca dengan hak server, tidak bergantung pada aturan RLS
+      const { data: profile, error: profileError } = await supabaseAdmin
         .from('profiles')
         .select('name, role, is_active')
         .eq('id', data.user.id)
