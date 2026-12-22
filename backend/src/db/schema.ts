@@ -7,7 +7,9 @@ import {
   integer,
   boolean,
   index,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 export const profiles = pgTable('profiles', {
   id: uuid('id').primaryKey(),
@@ -120,3 +122,27 @@ export const auditLogs = pgTable('audit_logs', {
 }, (table) => [
   index('audit_logs_created_at_idx').on(table.createdAt),
 ]);
+// Pengajuan koreksi transaksi dari Karyawan.
+// Status: Menunggu -> Disetujui -> Digunakan, atau Menunggu -> Ditolak.
+export const correctionRequests = pgTable('correction_requests', {
+  id: serial('id').primaryKey(),
+  transactionId: integer('transaction_id')
+    .references(() => transactions.id)
+    .notNull(),
+  requesterId: uuid('requester_id')
+    .references(() => profiles.id)
+    .notNull(),
+  reason: varchar('reason', { length: 500 }).notNull(),
+  status: varchar('status', { length: 20 }).notNull().default('Menunggu'),
+  reviewedBy: uuid('reviewed_by').references(() => profiles.id),
+  createdAt: timestamp('created_at').defaultNow(),
+  reviewedAt: timestamp('reviewed_at'),
+  usedAt: timestamp('used_at'),
+}, (table) => [
+  index('correction_requests_requester_created_idx').on(table.requesterId, table.createdAt),
+  index('correction_requests_status_idx').on(table.status),
+  // Satu transaksi hanya boleh punya satu pengajuan yang masih berjalan
+  uniqueIndex('correction_requests_open_unique')
+    .on(table.transactionId)
+    .where(sql`${table.status} in ('Menunggu', 'Disetujui')`),
+]).enableRLS();

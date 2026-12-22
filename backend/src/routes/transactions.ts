@@ -1,5 +1,5 @@
 import { Elysia, t } from 'elysia';
-import { eq, desc } from 'drizzle-orm';
+import { and, eq, desc } from 'drizzle-orm';
 import { db } from '../db';
 import {
   transactions,
@@ -9,8 +9,20 @@ import {
   physicalStocks,
   stockMovements,
   auditLogs,
+  correctionRequests,
 } from '../db/schema';
 import { authenticateUser, authorizeAdmin } from '../lib/auth';
+import { notifyAdmins } from '../lib/notify';
+
+// Error dengan kode status HTTP tertentu (dipakai di PUT transaksi)
+class HttpError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 
 const idValidation = t.Object({
   id: t.String({ pattern: '^[1-9][0-9]*$' }),
@@ -368,12 +380,10 @@ export const transactionRoutes = new Elysia({
       return { status: 'error', message: auth.message };
     }
 
-    if (!authorizeAdmin(auth.user.role)) {
-      set.status = 403;
-      return { status: 'error', message: 'Akses khusus Admin' };
-    }
-
-    const adminId = auth.user.id;
+    // Admin boleh mengedit semua transaksi. Karyawan hanya boleh mengedit
+    // transaksinya sendiri, satu kali, setelah pengajuan koreksinya disetujui.
+    const isAdmin = authorizeAdmin(auth.user.role);
+    const actorId = auth.user.id;
     const product = body.product.trim();
     const type = body.type.trim();
 
@@ -391,7 +401,38 @@ export const transactionRoutes = new Elysia({
           .limit(1)
           .for('update');
 
-        if (!old) throw new Error('Transaksi tidak ditemukan');
+        if (!old) throw new HttpError(404, 'Transaksi tidak ditemukan');
+
+        let approvedCorrection: { id: number } | undefined;
+
+        if (!isAdmin) {
+          if (old.profileId !== actorId) {
+            throw new HttpError(
+              403,
+              'Kamu hanya bisa mengoreksi transaksimu sendiri',
+            );
+          }
+
+          [approvedCorrection] = await tx
+            .select({ id: correctionRequests.id })
+            .from(correctionRequests)
+            .where(
+              and(
+                eq(correctionRequests.transactionId, old.id),
+                eq(correctionRequests.requesterId, actorId),
+                eq(correctionRequests.status, 'Disetujui'),
+              ),
+            )
+            .limit(1)
+            .for('update');
+
+          if (!approvedCorrection) {
+            throw new HttpError(
+              403,
+              'Transaksi ini belum disetujui Admin untuk dikoreksi. Ajukan koreksi terlebih dahulu.',
+            );
+          }
+        }
 
         await reverseEffects(tx, old);
 
@@ -426,18 +467,36 @@ export const transactionRoutes = new Elysia({
 
         // Catat siapa yang mengedit transaksi (audit trail).
         // Ada di dalam db.transaction yang sama: jika gagal, semuanya dibatalkan.
-                await tx.insert(auditLogs).values({
-          profileId: adminId,
+        await tx.insert(auditLogs).values({
+          profileId: actorId,
           action: 'EDIT_TRANSAKSI',
           entity: 'transactions',
           description: (
-            `Edit transaksi #${old.id}: ` +
+            `Edit transaksi #${old.id}` +
+            (approvedCorrection
+              ? ` (koreksi Karyawan, pengajuan #${approvedCorrection.id})`
+              : '') +
+            ': ' +
             `status ${old.status} -> ${body.status}, ` +
             `nominal ${old.amount} -> ${body.amount}, ` +
             `jenis ${old.type} -> ${type}, ` +
             `produk "${old.product}" -> "${product}"`
           ).slice(0, 500),
         });
+
+        // Pengajuan hanya berlaku satu kali
+        if (approvedCorrection) {
+          await tx
+            .update(correctionRequests)
+            .set({ status: 'Digunakan', usedAt: new Date() })
+            .where(eq(correctionRequests.id, approvedCorrection.id));
+
+          await notifyAdmins(
+            tx,
+            `Koreksi transaksi #${old.id} diterapkan`,
+            `${auth.user.name} sudah mengoreksi transaksi #${old.id} (${old.product}).`,
+          );
+        }
 
         return updated;
       });
@@ -449,7 +508,7 @@ export const transactionRoutes = new Elysia({
       };
     } catch (error) {
       console.error('Update transaction error:', error);
-      set.status = 400;
+      set.status = error instanceof HttpError ? error.status : 400;
       return {
         status: 'error',
         message: error instanceof Error ? error.message : 'Gagal memperbarui transaksi',
@@ -495,6 +554,18 @@ export const transactionRoutes = new Elysia({
           .select()
           .from(stockMovements)
           .where(eq(stockMovements.transactionId, old.id));
+
+        const requests = await tx
+          .select({ id: correctionRequests.id })
+          .from(correctionRequests)
+          .where(eq(correctionRequests.transactionId, old.id))
+          .limit(1);
+
+        if (requests.length > 0) {
+          throw new Error(
+            'Transaksi yang punya pengajuan koreksi tidak boleh dihapus karena menjadi bagian dari jejak audit.',
+          );
+        }
 
         if (movements.length > 0 || stocks.length > 0) {
           throw new Error(

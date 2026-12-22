@@ -10,6 +10,7 @@ import { reportRoutes } from './src/routes/reports';
 import { userRoutes } from './src/routes/users';
 import { profileRoutes } from './src/routes/profile';
 import { googleAuthRoutes } from './src/routes/auth-google';
+import { correctionRoutes } from './src/routes/corrections';
 
 const app = new Elysia()
   .use(transactionRoutes)
@@ -21,6 +22,7 @@ const app = new Elysia()
   .use(userRoutes)
   .use(profileRoutes)
   .use(googleAuthRoutes)
+  .use(correctionRoutes)
 
   // Cek koneksi API
   .get('/', () => ({
