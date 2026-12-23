@@ -13,7 +13,7 @@ type Transaction = {
   notes: string;
 };
 type User = {
-  id: number;
+  id: string;
   name: string;
   email: string;
   role: string;
@@ -31,7 +31,11 @@ type LoginUser = {
 let isAuthenticated = $state(false);
 let currentUser = $state<LoginUser | null>(null);
 let accessToken = $state('');
-async function loadTransactions(token: string) {
+let transactionsLoading = $state(false);
+
+async function loadTransactions(token: string, silent = false) {
+  if (!silent) transactionsLoading = true;
+
   try {
     const response = await fetch('/api/transactions', {
       headers: {
@@ -58,7 +62,9 @@ async function loadTransactions(token: string) {
 
   } catch (error) {
     console.error('Gagal mengambil transaksi:', error);
-    alert('Gagal mengambil data transaksi dari server.');
+    if (!silent) alert('Gagal mengambil data transaksi dari server.');
+  } finally {
+    transactionsLoading = false;
   }
 }
 
@@ -73,8 +79,8 @@ type ReportSummary = {
 let reportSummary = $state<ReportSummary | null>(null);
 let reportSummaryLoading = $state(false);
 
-async function loadReportSummary(token: string) {
-  reportSummaryLoading = true;
+async function loadReportSummary(token: string, silent = false) {
+  if (!silent) reportSummaryLoading = true;
 
   try {
     const response = await fetch('/api/reports/summary', {
@@ -92,7 +98,7 @@ async function loadReportSummary(token: string) {
     reportSummary = result.data;
   } catch (error) {
     console.error('Gagal mengambil ringkasan Dashboard:', error);
-    reportSummary = null;
+    if (!silent) reportSummary = null;
   } finally {
     reportSummaryLoading = false;
   }
@@ -107,15 +113,113 @@ function handleLogin(user: LoginUser, token: string) {
   isAuthenticated = true;
   activePage = 'Dashboard';
 
+  loadProfile(token, true);
   loadTransactions(token);
   loadBalances(token);
   loadPhysicalStocks(token);
   loadVoucherStocks(token);
+  loadNotifications(token, true);
+  loadCorrections(token, true);
 
   if (user.role === 'ADMIN') {
     loadReportSummary(token);
+    loadUsers(token);
   }
 }
+
+// Mengambil profil terbaru. Jika token sudah tidak berlaku atau akun
+// dinonaktifkan Admin, pengguna otomatis keluar.
+async function loadProfile(token: string, silent = false) {
+  try {
+    const response = await fetch('/api/profile/me', {
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+
+    if (response.status === 401 || response.status === 403) {
+      if (isAuthenticated) {
+        handleLogout();
+        alert('Sesi berakhir atau akun dinonaktifkan. Silakan login kembali.');
+      }
+      return;
+    }
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal mengambil profil');
+    }
+
+    employeeName = result.data.name;
+    employeeEmail = result.data.email;
+    employeeCode = currentUser
+      ? `EMP-${currentUser.id.slice(0, 6).toUpperCase()}`
+      : '-';
+    employeeJoined = result.data.createdAt
+      ? new Date(result.data.createdAt).toLocaleDateString('id-ID', {
+          day: '2-digit',
+          month: 'long',
+          year: 'numeric'
+        })
+      : '-';
+
+    if (currentUser) {
+      currentUser = { ...currentUser, name: result.data.name };
+    }
+  } catch (error) {
+    console.error('Gagal mengambil profil:', error);
+    if (!silent) alert('Gagal mengambil data profil.');
+  }
+}
+
+// Pembaruan data otomatis supaya perubahan Admin dan Karyawan saling terlihat
+const REFRESH_INTERVAL_MS = 20000;
+let refreshing = false;
+
+async function refreshAll(): Promise<void> {
+  if (!accessToken || !currentUser || refreshing) return;
+
+  refreshing = true;
+  const token = accessToken;
+  const admin = currentUser.role === 'ADMIN';
+
+  try {
+    await Promise.allSettled([
+      loadProfile(token, true),
+      loadTransactions(token, true),
+      loadBalances(token, true),
+      loadVoucherStocks(token, true),
+      loadPhysicalStocks(token, true),
+      loadNotifications(token, true),
+      loadCorrections(token, true),
+      ...(admin
+        ? [loadReportSummary(token, true), loadUsers(token, true)]
+        : [])
+    ]);
+  } finally {
+    refreshing = false;
+  }
+}
+
+$effect(() => {
+  if (!isAuthenticated) return;
+
+  const timer = setInterval(() => {
+    if (!document.hidden) void refreshAll();
+  }, REFRESH_INTERVAL_MS);
+
+  const onVisible = () => {
+    if (!document.hidden) void refreshAll();
+  };
+
+  document.addEventListener('visibilitychange', onVisible);
+
+  return () => {
+    clearInterval(timer);
+    document.removeEventListener('visibilitychange', onVisible);
+  };
+});
 
 function handleLogout() {
   isAuthenticated = false;
@@ -124,6 +228,10 @@ function handleLogout() {
   transactions = [];
   bankAccounts = [];
   balanceHistory = [];
+  users = [];
+  serverNotifications = [];
+  readSystemAlertIds = [];
+  corrections = [];
 }
 
 let activePage = $state('Dashboard');
@@ -131,6 +239,64 @@ let userRole = $state('ADMIN'); // 'ADMIN' atau 'KARYAWAN' - edit/hapus hanya un
 let showProfileModal = $state(false);
 let employeeName = $state('Karyawan WHD');
 let employeeEmail = $state('karyawan@whdcounter.com');
+let employeeCode = $state('-');
+let employeeJoined = $state('-');
+let profileNameDraft = $state('');
+let profileSaving = $state(false);
+
+function openProfileModal(): void {
+  profileNameDraft = employeeName;
+  showProfileModal = true;
+}
+
+async function saveProfile(): Promise<void> {
+  if (profileSaving) return;
+
+  const name = profileNameDraft.trim();
+
+  if (!name) {
+    alert('Nama tidak boleh kosong!');
+    return;
+  }
+
+  if (name.length > 100) {
+    alert('Nama maksimal 100 karakter.');
+    return;
+  }
+
+  profileSaving = true;
+
+  try {
+    const response = await fetch('/api/profile/me', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`
+      },
+      body: JSON.stringify({ name })
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal memperbarui profil');
+    }
+
+    employeeName = result.data.name;
+
+    if (currentUser) {
+      currentUser = { ...currentUser, name: result.data.name };
+    }
+
+    showProfileModal = false;
+    alert('Profil berhasil diperbarui!');
+  } catch (error) {
+    console.error('Gagal memperbarui profil:', error);
+    alert(error instanceof Error ? error.message : 'Gagal memperbarui profil.');
+  } finally {
+    profileSaving = false;
+  }
+}
 const menus = $derived(
   userRole === 'ADMIN'
     ? [
@@ -175,7 +341,7 @@ type BalanceMovement = {
 let bankAccounts = $state<BankAccount[]>([]);
 let balanceHistory = $state<BalanceMovement[]>([]);
 
-async function loadBalances(token: string) {
+async function loadBalances(token: string, silent = false) {
   try {
     const response = await fetch('/api/balances', {
       headers: {
@@ -192,14 +358,18 @@ async function loadBalances(token: string) {
     bankAccounts = result.data;
   } catch (error) {
     console.error('Gagal mengambil saldo:', error);
-    alert('Gagal mengambil data saldo rekening.');
+    if (!silent) alert('Gagal mengambil data saldo rekening.');
     return;
   }
 
-  await loadBalanceHistory(token, bankAccounts);
+  await loadBalanceHistory(token, bankAccounts, silent);
 }
 
-async function loadBalanceHistory(token: string, accounts: BankAccount[]) {
+async function loadBalanceHistory(
+  token: string,
+  accounts: BankAccount[],
+  silent = false
+) {
   try {
     const results = await Promise.all(
       accounts.map(async (account) => {
@@ -229,7 +399,7 @@ async function loadBalanceHistory(token: string, accounts: BankAccount[]) {
     });
   } catch (error) {
     console.error('Gagal mengambil riwayat saldo:', error);
-    alert('Gagal mengambil riwayat pergerakan saldo.');
+    if (!silent) alert('Gagal mengambil riwayat pergerakan saldo.');
   }
 }
 
@@ -264,7 +434,7 @@ function formatMovementDate(value: string | null): string {
     minute: '2-digit'
   });
 }
-async function loadPhysicalStocks(token: string) {
+async function loadPhysicalStocks(token: string, silent = false) {
   try {
     const response = await fetch('/api/physical-stocks', {
       headers: {
@@ -281,10 +451,10 @@ async function loadPhysicalStocks(token: string) {
     physicalStocks = result.data;
   } catch (error) {
     console.error('Gagal mengambil stok barang:', error);
-    alert('Gagal mengambil data stok barang fisik.');
+    if (!silent) alert('Gagal mengambil data stok barang fisik.');
   }
 }
-async function loadVoucherStocks(token: string) {
+async function loadVoucherStocks(token: string, silent = false) {
   try {
     const response = await fetch('/api/vouchers', {
       headers: {
@@ -301,12 +471,13 @@ async function loadVoucherStocks(token: string) {
     voucherStocks = result.data;
   } catch (error) {
     console.error('Gagal mengambil stok voucher:', error);
-    alert('Gagal mengambil data stok voucher.');
+    if (!silent) alert('Gagal mengambil data stok voucher.');
   }
 }
 
 type Notification = {
-  id: number;
+  id: string;
+  title?: string;
   message: string;
   time: string;
   type: string;
@@ -314,32 +485,119 @@ type Notification = {
   read: boolean;
 };
 
-let alerts = $state<Notification[]>([
-  {
-    id: 1,
-    message: 'Voucher XL 5GB akan segera kedaluwarsa dalam 3 hari',
-    time: 'Hari ini, 09:20',
-    type: 'warning',
-    category: 'Expiry Alert',
-    read: false
-  },
-  {
-    id: 2,
-    message: 'Saldo Telkomsel tinggal Rp 50.000',
-    time: 'Hari ini, 08:45',
-    type: 'danger',
-    category: 'Low Balance',
-    read: false
-  },
-  {
-    id: 3,
-    message: 'Ada 5 barang fisik yang terdeteksi sebagai dead stock',
-    time: 'Kemarin, 17:30',
-    type: 'danger',
-    category: 'Dead Stock',
-    read: false
+// Bentuk data dari backend: GET /notifications
+type ServerNotification = {
+  id: number;
+  title: string;
+  message: string;
+  isRead: boolean;
+  createdAt: string | null;
+};
+
+const LOW_BALANCE_LIMIT = 100000;
+const EXPIRY_WARNING_DAYS = 3;
+
+let serverNotifications = $state<ServerNotification[]>([]);
+let readSystemAlertIds = $state<string[]>([]);
+
+function formatNotificationTime(value: string | null): string {
+  if (!value) return '-';
+  return new Date(value).toLocaleString('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+}
+
+// Peringatan sistem dihitung dari data nyata (saldo rekening dan voucher)
+let systemAlerts = $derived.by<Notification[]>(() => {
+  const list: Notification[] = [];
+
+  for (const account of bankAccounts) {
+    if (account.balance < LOW_BALANCE_LIMIT) {
+      const id = `sys-balance-${account.id}`;
+
+      list.push({
+        id,
+        message: `Saldo ${account.bankName} tinggal Rp ${account.balance.toLocaleString('id-ID')}`,
+        time: 'Saat ini',
+        type: 'danger',
+        category: 'Low Balance',
+        read: readSystemAlertIds.includes(id)
+      });
+    }
   }
-]);
+
+  const now = Date.now();
+
+  for (const voucher of voucherStocks) {
+    if (!voucher.expiryDate || voucher.quantity <= 0) continue;
+
+    const daysLeft = Math.ceil(
+      (new Date(voucher.expiryDate).getTime() - now) / 86400000
+    );
+
+    if (daysLeft > EXPIRY_WARNING_DAYS) continue;
+
+    const id = `sys-expiry-${voucher.id}`;
+    const when =
+      daysLeft < 0
+        ? 'sudah kedaluwarsa'
+        : daysLeft === 0
+          ? 'kedaluwarsa hari ini'
+          : `akan kedaluwarsa dalam ${daysLeft} hari`;
+
+    list.push({
+      id,
+      message: `Voucher ${voucher.productName} ${when}`,
+      time: 'Saat ini',
+      type: daysLeft <= 0 ? 'danger' : 'warning',
+      category: 'Expiry Alert',
+      read: readSystemAlertIds.includes(id)
+    });
+  }
+
+  return list;
+});
+
+let serverAlerts = $derived.by<Notification[]>(() =>
+  serverNotifications.map((item) => ({
+    id: `srv-${item.id}`,
+    title: item.title,
+    message: item.message,
+    time: formatNotificationTime(item.createdAt),
+    type: 'info',
+    category: item.title.toLowerCase().includes('koreksi')
+      ? 'Pengajuan Koreksi'
+      : 'Info',
+    read: item.isRead
+  }))
+);
+
+let alerts = $derived([...systemAlerts, ...serverAlerts]);
+
+async function loadNotifications(token: string, silent = false) {
+  try {
+    const response = await fetch('/api/notifications', {
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal mengambil notifikasi');
+    }
+
+    serverNotifications = result.data;
+  } catch (error) {
+    console.error('Gagal mengambil notifikasi:', error);
+    if (!silent) alert('Gagal mengambil notifikasi.');
+  }
+}
+
 let reportPeriod = $state('Hari Ini');
 let customStartDate = $state('');
 let customEndDate = $state('');
@@ -448,102 +706,230 @@ let filteredAlerts = $derived(
         (alert) => alert.category === activeNotificationFilter
       )
 );
+// Data dari backend: GET /corrections
 type Correction = {
   id: number;
   transactionId: number;
   reason: string;
-  status: 'Menunggu' | 'Disetujui' | 'Ditolak';
+  status: 'Menunggu' | 'Disetujui' | 'Ditolak' | 'Digunakan';
+  createdAt: string | null;
+  reviewedAt: string | null;
+  usedAt: string | null;
+  requesterId: string;
+  requesterName: string;
+  transactionProduct: string;
+  transactionType: string;
+  transactionAmount: number;
 };
 
 let corrections = $state<Correction[]>([]);
 let correctionReason = $state('');
-let transactions = $state<Transaction[]>([]);
-let users = $state<User[]>([
-  {
-    id: 1,
-    name: 'Nada Lahfah',
-    email: 'admin@whdcounter.com',
-    role: 'Admin',
-    status: 'Aktif'
-  },
-  {
-    id: 2,
-    name: 'Karyawan Konter',
-    email: 'karyawan@whdcounter.com',
-    role: 'Karyawan',
-    status: 'Aktif'
+let correctionSending = $state(false);
+let correctionBusyId = $state<number | null>(null);
+
+// Pengajuan terbaru untuk satu transaksi (daftar dari backend sudah terurut terbaru)
+function correctionFor(transactionId: number): Correction | undefined {
+  return corrections.find((item) => item.transactionId === transactionId);
+}
+
+async function loadCorrections(token: string, silent = false) {
+  try {
+    const response = await fetch('/api/corrections', {
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal mengambil pengajuan koreksi');
+    }
+
+    corrections = result.data;
+  } catch (error) {
+    console.error('Gagal mengambil pengajuan koreksi:', error);
+    if (!silent) alert('Gagal mengambil pengajuan koreksi.');
   }
-]);
+}
+let transactions = $state<Transaction[]>([]);
+let users = $state<User[]>([]);
 let showUserModal = $state(false);
-let editingUserId = $state<number | null>(null);
+let editingUserId = $state<string | null>(null);
+let userSaving = $state(false);
 
 let newUser = $state({
   name: '',
   email: '',
+  password: '',
   role: 'Karyawan',
   status: 'Aktif'
 });
+
+// Data dari backend: { id, name, email, role: 'ADMIN' | 'KARYAWAN', isActive }
+type ApiProfile = {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+  isActive: boolean;
+};
+
+function mapProfile(profile: ApiProfile): User {
+  return {
+    id: profile.id,
+    name: profile.name,
+    email: profile.email,
+    role: profile.role === 'ADMIN' ? 'Admin' : 'Karyawan',
+    status: profile.isActive ? 'Aktif' : 'Nonaktif'
+  };
+}
+
+async function loadUsers(token: string, silent = false) {
+  try {
+    const response = await fetch('/api/users', {
+      headers: {
+        Authorization: `Bearer ${token}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal mengambil daftar pengguna');
+    }
+
+    users = (result.data as ApiProfile[]).map(mapProfile);
+  } catch (error) {
+    console.error('Gagal mengambil daftar pengguna:', error);
+    if (!silent) alert('Gagal mengambil daftar pengguna.');
+  }
+}
+
+function emptyUserForm() {
+  return {
+    name: '',
+    email: '',
+    password: '',
+    role: 'Karyawan',
+    status: 'Aktif'
+  };
+}
+
 function editUser(user: User): void {
   editingUserId = user.id;
 
   newUser = {
     name: user.name,
     email: user.email,
+    password: '',
     role: user.role,
     status: user.status
   };
 
   showUserModal = true;
 }
-function resetUserForm(): void {
-  newUser = {
-    name: '',
-    email: '',
-    role: 'Karyawan',
-    status: 'Aktif'
-  };
 
+function resetUserForm(): void {
+  newUser = emptyUserForm();
   editingUserId = null;
   showUserModal = false;
 }
-function deleteUser(id: number): void {
-  const confirmed = confirm('Yakin ingin menghapus pengguna ini?');
+
+// "Hapus" = menonaktifkan akun Karyawan (riwayat transaksi tetap tersimpan)
+async function deleteUser(id: string): Promise<void> {
+  const confirmed = confirm(
+    'Nonaktifkan akun ini? Pengguna tidak bisa login lagi, tetapi riwayat transaksinya tetap tersimpan.'
+  );
 
   if (!confirmed) return;
 
-  users = users.filter(user => user.id !== id);
-}
-function addUser(): void {
-  if (!newUser.name.trim() || !newUser.email.trim()) return;
-
-  if (editingUserId !== null) {
-    users = users.map(user =>
-      user.id === editingUserId
-        ? { ...user, ...newUser }
-        : user
-    );
-  } else {
-    users = [
-      ...users,
-      {
-        id: Math.max(0, ...users.map(user => user.id)) + 1,
-        name: newUser.name.trim(),
-        email: newUser.email.trim(),
-        role: newUser.role,
-        status: newUser.status
+  try {
+    const response = await fetch(`/api/users/${id}`, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${accessToken}`
       }
-    ];
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal menonaktifkan akun');
+    }
+
+    await loadUsers(accessToken);
+  } catch (error) {
+    console.error('Gagal menonaktifkan akun:', error);
+    alert(error instanceof Error ? error.message : 'Gagal menonaktifkan akun.');
+  }
+}
+
+async function addUser(): Promise<void> {
+  if (userSaving) return;
+
+  const name = newUser.name.trim();
+  const email = newUser.email.trim().toLowerCase();
+
+  if (!name || !email) {
+    alert('Nama dan email wajib diisi.');
+    return;
   }
 
-  newUser = {
-    name: '',
-    email: '',
-    role: 'Karyawan',
-    status: 'Aktif'
-  };
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    alert('Format email tidak valid.');
+    return;
+  }
 
-  editingUserId = null;
-  showUserModal = false;
+  if (editingUserId === null && newUser.password.length < 6) {
+    alert('Password minimal 6 karakter.');
+    return;
+  }
+
+  userSaving = true;
+
+  try {
+    const response =
+      editingUserId !== null
+        ? await fetch(`/api/users/${editingUserId}`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${accessToken}`
+            },
+            body: JSON.stringify({
+              name,
+              email,
+              isActive: newUser.status === 'Aktif'
+            })
+          })
+        : await fetch('/api/users', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${accessToken}`
+            },
+            body: JSON.stringify({
+              name,
+              email,
+              password: newUser.password
+            })
+          });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal menyimpan pengguna');
+    }
+
+    resetUserForm();
+    await loadUsers(accessToken);
+  } catch (error) {
+    console.error('Gagal menyimpan pengguna:', error);
+    alert(error instanceof Error ? error.message : 'Gagal menyimpan pengguna.');
+  } finally {
+    userSaving = false;
+  }
 }
 let monthlyRevenue = $derived.by(() => {
   const months = [
@@ -797,36 +1183,90 @@ function openCorrectionModal(): void {
   correctionReason = '';
   activeModal = 'correction';
 }
-function saveCorrection(): void {
-  if (!correctionReason.trim() || !viewingTransaction) {
-    alert('Alasan koreksi wajib diisi!');
+async function saveCorrection(): Promise<void> {
+  if (!viewingTransaction || correctionSending) return;
+
+  const reason = correctionReason.trim();
+
+  if (reason.length < 10) {
+    alert('Alasan koreksi minimal 10 huruf.');
     return;
   }
 
-  corrections.push({
-    id: Date.now(),
-    transactionId: viewingTransaction.id,
-    reason: correctionReason,
-    status: 'Menunggu'
-  });
+  correctionSending = true;
 
-  alert('Pengajuan koreksi berhasil dikirim ke Admin!');
-  closeModal();
-}
-function approveCorrection(id: number): void {
-  corrections = corrections.map((item) =>
-    item.id === id && item.status === 'Menunggu'
-      ? { ...item, status: 'Disetujui' }
-      : item
-  );
+  try {
+    const response = await fetch('/api/corrections', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`
+      },
+      body: JSON.stringify({
+        transactionId: viewingTransaction.id,
+        reason
+      })
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal mengirim pengajuan koreksi');
+    }
+
+    await loadCorrections(accessToken, true);
+    closeModal();
+    alert('Pengajuan koreksi berhasil dikirim ke Admin!');
+  } catch (error) {
+    console.error('Gagal mengirim pengajuan koreksi:', error);
+    alert(
+      error instanceof Error
+        ? error.message
+        : 'Gagal mengirim pengajuan koreksi.'
+    );
+  } finally {
+    correctionSending = false;
+  }
 }
 
-function rejectCorrection(id: number): void {
-  corrections = corrections.map((item) =>
-    item.id === id && item.status === 'Menunggu'
-      ? { ...item, status: 'Ditolak' }
-      : item
-  );
+async function reviewCorrection(
+  id: number,
+  decision: 'approve' | 'reject'
+): Promise<void> {
+  if (correctionBusyId !== null) return;
+
+  correctionBusyId = id;
+
+  try {
+    const response = await fetch(`/api/corrections/${id}/${decision}`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal memproses pengajuan');
+    }
+  } catch (error) {
+    console.error('Gagal memproses pengajuan:', error);
+    alert(
+      error instanceof Error ? error.message : 'Gagal memproses pengajuan.'
+    );
+  } finally {
+    correctionBusyId = null;
+    await loadCorrections(accessToken, true);
+  }
+}
+
+function approveCorrection(id: number): Promise<void> {
+  return reviewCorrection(id, 'approve');
+}
+
+function rejectCorrection(id: number): Promise<void> {
+  return reviewCorrection(id, 'reject');
 }
 function openDeleteModal(id: number): void {
   deletingTransactionId = id;
@@ -918,6 +1358,7 @@ async function saveTransaction(): Promise<void> {
     await loadBalances(accessToken);
     await loadPhysicalStocks(accessToken);
     await loadVoucherStocks(accessToken);
+    await loadCorrections(accessToken, true);
 
     closeModal();
 
@@ -1208,19 +1649,58 @@ async function deletePhysicalStock(id: number): Promise<void> {
     alert(error instanceof Error ? error.message : 'Terjadi kesalahan.');
   }
 }
-function markAllNotificationsRead(): void {
-  alerts = alerts.map((alert) => ({
-    ...alert,
-    read: true
-  }));
+async function markServerNotificationRead(serverId: number): Promise<boolean> {
+  try {
+    const response = await fetch(`/api/notifications/${serverId}/read`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`
+      }
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== 'success') {
+      throw new Error(result.message || 'Gagal menandai notifikasi');
+    }
+
+    serverNotifications = serverNotifications.map((item) =>
+      item.id === serverId ? { ...item, isRead: true } : item
+    );
+
+    return true;
+  } catch (error) {
+    console.error('Gagal menandai notifikasi:', error);
+    return false;
+  }
 }
 
-function markNotificationRead(id: number): void {
-  alerts = alerts.map((alert) =>
-    alert.id === id
-      ? { ...alert, read: true }
-      : alert
+async function markNotificationRead(id: string): Promise<void> {
+  if (id.startsWith('sys-')) {
+    if (!readSystemAlertIds.includes(id)) {
+      readSystemAlertIds = [...readSystemAlertIds, id];
+    }
+    return;
+  }
+
+  const ok = await markServerNotificationRead(Number(id.replace('srv-', '')));
+
+  if (!ok) alert('Gagal menandai notifikasi sebagai dibaca.');
+}
+
+async function markAllNotificationsRead(): Promise<void> {
+  readSystemAlertIds = Array.from(
+    new Set([...readSystemAlertIds, ...systemAlerts.map((item) => item.id)])
   );
+
+  const unread = serverNotifications.filter((item) => !item.isRead);
+  const results = await Promise.all(
+    unread.map((item) => markServerNotificationRead(item.id))
+  );
+
+  if (results.includes(false)) {
+    alert('Sebagian notifikasi gagal ditandai sebagai dibaca.');
+  }
 }
 </script>
 
@@ -1379,12 +1859,14 @@ function markNotificationRead(id: number): void {
               <button class="text-button" onclick={() => activePage = 'Notifikasi'}>Lihat Semua →</button>
             </div>
 
-            {#each alerts as alert}
+            {#each alerts.slice(0, 5) as alert (alert.id)}
               <div class="alert-row">
                 <span class="alert-indicator {alert.type}">!</span>
                 <span class="alert-message">{alert.message}</span>
                 <small>{alert.time}</small>
               </div>
+            {:else}
+              <p class="empty-report">Belum ada notifikasi.</p>
             {/each}
           </article>
 
@@ -1539,6 +2021,7 @@ function markNotificationRead(id: number): void {
               </thead>
               <tbody>
                 {#each filteredTx as tx}
+                  {@const correction = correctionFor(tx.id)}
                   <tr>
                     <td>{tx.date}</td>
                     <td>{tx.product}</td>
@@ -1552,16 +2035,34 @@ function markNotificationRead(id: number): void {
     <button class="icon-button edit" onclick={() => openEditModal(tx)} title="Edit">✏</button>
     <button class="icon-button delete" onclick={() => openDeleteModal(tx.id)} title="Hapus">🗑</button>
   {:else}
-    <button
-      class="action-button"
-      onclick={() => {
-        viewingTransaction = { ...tx };
-        openCorrectionModal();
-      }}
-    >
-    <span>✎</span>
-      Ajukan Koreksi
-    </button>
+    {#if correction?.status === 'Menunggu'}
+      <button class="correction-chip pending" disabled>
+        <span aria-hidden="true">⏳</span>
+        Menunggu persetujuan
+      </button>
+    {:else if correction?.status === 'Disetujui'}
+      <button
+        class="correction-chip approved"
+        onclick={() => openEditModal(tx)}
+      >
+        <span aria-hidden="true">✔</span>
+        Edit sekarang
+      </button>
+    {:else}
+      <button
+        class="correction-chip"
+        title={correction?.status === 'Ditolak'
+          ? 'Pengajuan sebelumnya ditolak Admin'
+          : ''}
+        onclick={() => {
+          viewingTransaction = { ...tx };
+          openCorrectionModal();
+        }}
+      >
+        <span aria-hidden="true">✎</span>
+        {correction?.status === 'Ditolak' ? 'Ajukan Ulang' : 'Ajukan Koreksi'}
+      </button>
+    {/if}
   {/if}
 </td>
                   </tr>
@@ -1572,7 +2073,7 @@ function markNotificationRead(id: number): void {
         {:else}
           <div class="empty-state">
             <div class="empty-icon">📭</div>
-            <h3>Tidak ada transaksi ditemukan</h3>
+            <h3>{transactionsLoading ? 'Memuat transaksi...' : 'Tidak ada transaksi ditemukan'}</h3>
             <p>Coba ubah kata kunci pencarian atau filter jenis transaksi.</p>
             {#if isAdmin}
               <button class="primary-button" onclick={openAddModal}>Tambah Transaksi Pertama</button>
@@ -1916,30 +2417,38 @@ function markNotificationRead(id: number): void {
 {#if isAdmin}
   <div class="panel">
     <h3>Pengajuan Koreksi Transaksi</h3>
-    {#each corrections as correction}
+    {#each corrections.slice(0, 20) as correction (correction.id)}
       <div class="notification-card">
         <div class="notification-content">
-          <strong>Transaksi #{correction.transactionId}</strong>
-<p>{correction.reason}</p>
-<small>Status: {correction.status}</small>
+          <strong>
+            Transaksi #{correction.transactionId} · {correction.transactionProduct}
+          </strong>
+          <p>{correction.reason}</p>
+          <small>
+            Diajukan {correction.requesterName} ·
+            {formatNotificationTime(correction.createdAt)} ·
+            Status: {correction.status}
+          </small>
 
-{#if correction.status === 'Menunggu'}
-  <div class="correction-actions">
-    <button
-      class="primary-button"
-      onclick={() => approveCorrection(correction.id)}
-    >
-      Setujui
-    </button>
+          {#if correction.status === 'Menunggu'}
+            <div class="correction-actions">
+              <button
+                class="primary-button"
+                onclick={() => approveCorrection(correction.id)}
+                disabled={correctionBusyId !== null}
+              >
+                Setujui
+              </button>
 
-    <button
-      class="secondary-button"
-      onclick={() => rejectCorrection(correction.id)}
-    >
-      Tolak
-    </button>
-  </div>
-{/if}
+              <button
+                class="secondary-button"
+                onclick={() => rejectCorrection(correction.id)}
+                disabled={correctionBusyId !== null}
+              >
+                Tolak
+              </button>
+            </div>
+          {/if}
         </div>
       </div>
     {:else}
@@ -1948,7 +2457,7 @@ function markNotificationRead(id: number): void {
   </div>
 {/if}
   <div class="notification-tabs">
-    {#each ['Semua', 'Low Balance', 'Expiry Alert', 'Dead Stock'] as tab}
+    {#each ['Semua', 'Pengajuan Koreksi', 'Low Balance', 'Expiry Alert', 'Info'] as tab}
       <button
         class:active={activeNotificationFilter === tab}
         onclick={() => activeNotificationFilter = tab}
@@ -1959,10 +2468,11 @@ function markNotificationRead(id: number): void {
   </div>
 
   <div class="notification-list">
-    {#each filteredAlerts as alert}
+    {#each filteredAlerts as alert (alert.id)}
       <article class:unread={!alert.read} class="notification-card">
         <div class="notification-content">
           <span class="notification-type">{alert.category}</span>
+          {#if alert.title}<strong>{alert.title}</strong>{/if}
           <p>{alert.message}</p>
           <small>{alert.time}</small>
         </div>
@@ -2002,7 +2512,7 @@ function markNotificationRead(id: number): void {
   </div>
 
   <div class="profile-actions">
-    <button class="primary-button" onclick={() => showProfileModal = true}>
+    <button class="primary-button" onclick={openProfileModal}>
       ✏ Edit Profil
     </button>
 
@@ -2022,11 +2532,11 @@ function markNotificationRead(id: number): void {
             </div>
             <div>
   <label>ID Karyawan</label>
-  <p>EMP-001</p>
+  <p>{employeeCode}</p>
 </div>
 <div>
   <label>Tanggal Bergabung</label>
-  <p>01 Desember 2026</p>
+  <p>{employeeJoined}</p>
 </div>
             <div>
               <label>Email</label>
@@ -2207,7 +2717,7 @@ function markNotificationRead(id: number): void {
         </tr>
       </thead>
       <tbody>
-        {#each users as user}
+        {#each users as user (user.id)}
           <tr>
             <td>{user.name}</td>
             <td>{user.email}</td>
@@ -2218,22 +2728,30 @@ function markNotificationRead(id: number): void {
   </span>
 </td>
 <td>
-{#if isAdmin}
+{#if isAdmin && user.role !== 'Admin'}
   <div class="stock-action-buttons">
     <button
       class="stock-action-button"
       title="Edit Pengguna"
       onclick={() => editUser(user)}
     >✎</button>
-    <button
-      class="stock-action-button"
-      title="Hapus Pengguna"
-      onclick={() => deleteUser(user.id)}
-    >🗑</button>
+    {#if user.status === 'Aktif'}
+      <button
+        class="stock-action-button"
+        title="Nonaktifkan Pengguna"
+        onclick={() => deleteUser(user.id)}
+      >🗑</button>
+    {/if}
   </div>
 {/if}
   
 </td>
+          </tr>
+        {:else}
+          <tr>
+            <td colspan="5" style="text-align: center;">
+              Belum ada data pengguna
+            </td>
           </tr>
         {/each}
       </tbody>
@@ -2254,12 +2772,12 @@ function markNotificationRead(id: number): void {
 
       <div class="form-group">
         <label>Nama Pengguna</label>
-        <input type="text" value="Nada Lahfah" disabled />
+        <input type="text" value={employeeName} disabled />
       </div>
 
       <div class="form-group">
         <label>Email</label>
-        <input type="email" value="admin@whdcounter.com" disabled />
+        <input type="email" value={employeeEmail} disabled />
       </div>
 
       <div class="form-group">
@@ -2316,28 +2834,45 @@ function markNotificationRead(id: number): void {
         />
       </div>
 
+      {#if editingUserId === null}
+        <div class="form-group">
+          <label>Password</label>
+          <input
+            type="password"
+            placeholder="Minimal 6 karakter"
+            bind:value={newUser.password}
+          />
+        </div>
+      {/if}
+
       <div class="form-group">
         <label>Role</label>
-        <select bind:value={newUser.role}>
-          <option value="Karyawan">Karyawan</option>
-          <option value="Admin">Admin</option>
-        </select>
+        <input type="text" value={newUser.role} disabled />
+        <small>Akun baru selalu berperan sebagai Karyawan.</small>
       </div>
-<div class="form-group">
-  <label>Status</label>
-  <select bind:value={newUser.status}>
-    <option value="Aktif">Aktif</option>
-    <option value="Nonaktif">Nonaktif</option>
-  </select>
-</div>
+
+      {#if editingUserId !== null}
+        <div class="form-group">
+          <label>Status</label>
+          <select bind:value={newUser.status}>
+            <option value="Aktif">Aktif</option>
+            <option value="Nonaktif">Nonaktif</option>
+          </select>
+        </div>
+      {/if}
+
       <div class="form-actions">
         <button
           class="secondary-button"
           onclick={resetUserForm}
         >Batal</button>
 
-        <button class="primary-button" onclick={addUser}>
-          {editingUserId !== null ? 'Simpan Perubahan' : 'Simpan Pengguna'}
+        <button class="primary-button" onclick={addUser} disabled={userSaving}>
+          {userSaving
+            ? 'Menyimpan...'
+            : editingUserId !== null
+              ? 'Simpan Perubahan'
+              : 'Simpan Pengguna'}
         </button>
       </div>
     </div>
@@ -2779,26 +3314,57 @@ function markNotificationRead(id: number): void {
   <div class="modal">
     <div class="modal-header">
       <h3>Ajukan Koreksi Transaksi</h3>
-      <button class="modal-close" onclick={closeModal}>✕</button>
+      <button class="modal-close" onclick={closeModal} aria-label="Tutup">✕</button>
     </div>
 
     <div class="modal-body">
-      <p>Transaksi ID: #{viewingTransaction?.id}</p>
+      {#if viewingTransaction}
+        <div class="correction-summary">
+          <div>
+            <small>Transaksi</small>
+            <strong>#{viewingTransaction.id}</strong>
+          </div>
+          <div>
+            <small>Tanggal</small>
+            <strong>{viewingTransaction.date}</strong>
+          </div>
+          <div>
+            <small>Produk</small>
+            <strong>{viewingTransaction.product}</strong>
+          </div>
+          <div>
+            <small>Nominal</small>
+            <strong>{viewingTransaction.amount}</strong>
+          </div>
+        </div>
+      {/if}
 
-      <label>Alasan Koreksi</label>
-      <textarea
-        bind:value={correctionReason}
-        placeholder="Jelaskan kesalahan pada transaksi ini..."
-        rows="4"
-      ></textarea>
+      <div class="form-group">
+        <label for="correction-reason">Alasan koreksi</label>
+        <textarea
+          id="correction-reason"
+          bind:value={correctionReason}
+          maxlength="500"
+          rows="5"
+          placeholder="Contoh: Nominal salah ketik, seharusnya Rp 50.000."
+        ></textarea>
+        <div class="field-hint">
+          <span>Minimal 10 huruf</span>
+          <span>{correctionReason.length}/500</span>
+        </div>
+      </div>
     </div>
 
     <div class="modal-footer">
       <button class="secondary-button" onclick={closeModal}>
         Batal
       </button>
-      <button class="primary-button" onclick={saveCorrection}>
-        Kirim Pengajuan
+      <button
+        class="primary-button"
+        onclick={saveCorrection}
+        disabled={correctionReason.trim().length < 10 || correctionSending}
+      >
+        {correctionSending ? 'Mengirim...' : 'Kirim Pengajuan'}
       </button>
     </div>
   </div>
@@ -2837,12 +3403,13 @@ function markNotificationRead(id: number): void {
       <div class="modal-body">
         <div class="form-group">
           <label>Nama Lengkap</label>
-          <input bind:value={employeeName} placeholder="Masukkan nama lengkap" />
+          <input bind:value={profileNameDraft} maxlength="100" placeholder="Masukkan nama lengkap" />
         </div>
 
         <div class="form-group">
           <label>Email</label>
-          <input type="email" bind:value={employeeEmail} placeholder="Masukkan email" />
+          <input type="email" value={employeeEmail} disabled />
+          <small>Email tidak bisa diubah karena dipakai untuk login.</small>
         </div>
       </div>
 
@@ -2852,20 +3419,10 @@ function markNotificationRead(id: number): void {
         </button>
         <button
   class="primary-button"
-  onclick={() => {
-    if (!employeeName.trim() || !employeeEmail.trim()) {
-      alert('Nama dan email tidak boleh kosong!');
-      return;
-    }
-if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(employeeEmail)) {
-  alert('Format email tidak valid!');
-  return;
-}
-    showProfileModal = false;
-    alert('Profil berhasil diperbarui!');
-  }}
+  onclick={saveProfile}
+  disabled={profileSaving}
 >
-  Simpan Perubahan
+  {profileSaving ? 'Menyimpan...' : 'Simpan Perubahan'}
 </button>
       </div>
     </div>
