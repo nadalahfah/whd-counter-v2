@@ -109,12 +109,6 @@ const app = new Elysia()
     }),
   });
 
-console.log(
-  app.routes.map((route) => `${route.method} ${route.path}`),
-);
-
-app.listen(3000);
-
-console.log(
-  `Backend running at ${app.server?.hostname}:${app.server?.port}`,
-);
+// Server dijalankan oleh local.ts (komputer sendiri) atau oleh Vercel.
+// Vercel tidak mendukung app.listen(), jadi app cukup diekspor.
+export default app;

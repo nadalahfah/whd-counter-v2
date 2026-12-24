@@ -1,7 +1,6 @@
-
 {
   "scripts": {
-    "start": "bun run index.ts",
+    "start": "bun run local.ts",
     "check": "bunx tsc --noEmit"
   },
   "dependencies": {

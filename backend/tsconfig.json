@@ -1,4 +1,3 @@
-
 {
   "compilerOptions": {
     "target": "ESNext",
@@ -13,6 +12,7 @@
   },
   "include": [
     "index.ts",
+    "local.ts",
     "src/**/*.ts",
     "drizzle.config.ts"
   ]
