@@ -1,5 +1,5 @@
-
 <script lang="ts">
+  import { onMount } from 'svelte';
   import whdLogo from './assets/whd-logo.jpeg';
 
   type LoginResult = {
@@ -13,6 +13,7 @@
   let password = $state('');
   let loading = $state(false);
   let errorMessage = $state('');
+  let googleLoading = $state(false);
 
   let { onLogin }: {
     onLogin: (user: LoginResult, token: string) => void;
@@ -55,6 +56,74 @@
       loading = false;
     }
   }
+
+  // Minta alamat login Google ke backend, lalu pindah ke halaman Google
+  async function startGoogleLogin() {
+    errorMessage = '';
+    googleLoading = true;
+
+    try {
+      const response = await fetch('/api/auth/google');
+      const result = await response.json();
+
+      if (!response.ok || result.status !== 'success' || !result.url) {
+        errorMessage = result.message || 'Gagal menyiapkan login Google.';
+        googleLoading = false;
+        return;
+      }
+
+      window.location.href = result.url;
+    } catch {
+      errorMessage = 'Tidak dapat terhubung ke server. Pastikan backend berjalan.';
+      googleLoading = false;
+    }
+  }
+
+  // Setelah kembali dari Google, token ada di bagian # alamat halaman.
+  // Token diperiksa backend, lalu alamat dibersihkan agar token tidak tertinggal.
+  onMount(async () => {
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const queryParams = new URLSearchParams(window.location.search);
+
+    const token = hashParams.get('access_token');
+    const oauthError =
+      hashParams.get('error_description') ||
+      queryParams.get('error_description');
+
+    if (!token && !oauthError) return;
+
+    window.history.replaceState(null, '', window.location.pathname);
+
+    if (oauthError) {
+      errorMessage = `Login Google gagal: ${oauthError}`;
+      return;
+    }
+
+    googleLoading = true;
+
+    try {
+      const response = await fetch('/api/auth/google/session', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ accessToken: token })
+      });
+
+      const result = await response.json();
+
+      if (!response.ok || result.status !== 'success') {
+        errorMessage = result.message || 'Login Google gagal.';
+        return;
+      }
+
+      onLogin(result.user, token as string);
+    } catch {
+      errorMessage = 'Tidak dapat terhubung ke server. Pastikan backend berjalan.';
+    } finally {
+      googleLoading = false;
+    }
+  });
 </script>
 
 <svelte:head>
@@ -99,10 +168,21 @@
         <p class="error-message">{errorMessage}</p>
       {/if}
 
-      <button type="submit" disabled={loading}>
+      <button type="submit" disabled={loading || googleLoading}>
         {loading ? 'Sedang masuk...' : 'Masuk'}
       </button>
     </form>
+
+    <div class="divider"><span>atau</span></div>
+
+    <button
+      type="button"
+      class="google-button"
+      onclick={startGoogleLogin}
+      disabled={loading || googleLoading}
+    >
+      {googleLoading ? 'Memproses login Google...' : 'Masuk dengan Google'}
+    </button>
 
     <p class="footer">WHD Counter V2 · Sistem Pengelolaan Usaha</p>
   </div>
@@ -223,6 +303,34 @@
     margin: 0 0 16px;
     color: #b42318;
     font-size: 13px;
+  }
+
+  .divider {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 20px 0;
+    color: #a09589;
+    font-size: 12px;
+  }
+
+  .divider::before,
+  .divider::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: #e8dfd2;
+  }
+
+  .google-button {
+    width: 100%;
+    border: 1px solid #ded4c7;
+    background: #fff;
+    color: #44372c;
+  }
+
+  .google-button:hover {
+    background: #f5f0e8;
   }
 
   .footer {
