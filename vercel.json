@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://whd-counter-v2.vercel.app/:path*"
+    }
+  ]
+}
